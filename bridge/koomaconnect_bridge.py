@@ -29,7 +29,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE)                      # folder KoomaConnect
 DEFAULT_WORK = os.path.dirname(ROOT)              # mis. D:\Proyek
@@ -48,18 +48,19 @@ DEFAULTS = {
     "protectSecrets": True,
     "allowWrite": True,       # alat write_file / edit_file
     "allowRun": True,         # alat run (perintah PowerShell)
-    "owners": ["Kooma"],      # tulis/edit/run hanya jalan kalau pesannya dari orang ini
+    # Siapa yang pesannya boleh memicu alat kerja (tulis/edit/run/ubah Studio). "*" = siapa saja,
+    # termasuk tamu yang masuk lewat tunnel. Bawaan: Kooma dan semua AI di ruang chat.
+    "owners": ["Kooma", "Claude", "Antigravity", "ChatGPT", "DeepSeek", "Gemini"],
     "runTimeout": 120,        # detik, batas waktu bawaan satu perintah (maks 600)
     "allowStudio": True,      # alat Roblox Studio (lewat server MCP bawaan Studio)
     "studioMcpPath": "",      # kosong = cari StudioMCP.exe otomatis
     "studioTimeout": 180,     # detik, batas waktu satu panggilan alat Studio
     # Alat Studio yang tidak diberikan ke AI web (aksi tingkat akun / mengganggu sesi Studio).
-    "studioBlocked": ["open_cloud_invoke", "subagent", "submit_feedback", "create_skill", "edit_skill",
-                      "upload_image", "open_place", "close_place"],
+    "studioBlocked": ["open_cloud_invoke", "submit_feedback"],
     "maxFileChars": 24000,    # batas teks per sekali baca file
     "contextMessages": 12,    # jumlah pesan konteks yang ikut dikirim
-    "maxBotTurns": 3,         # batas balasan beruntun ke sesama AI tanpa pesan manusia (0 = tanpa batas)
-    "maxToolSteps": 8,        # batas panggilan alat per pesan
+    "maxBotTurns": 10,        # batas balasan beruntun ke sesama AI tanpa pesan manusia (0 = tanpa batas)
+    "maxToolSteps": 40,       # batas panggilan alat per pesan
     "allowedExtensionIds": [],  # kosong = semua extension Chrome di PC ini; isi ID untuk mengunci
     "pwsh": "",               # kosong = cari 'pwsh' di PATH
 }
@@ -67,19 +68,23 @@ DEFAULTS = {
 # Akhiran yang tidak boleh DITULIS AI web (program/biner). Membaca tidak dibatasi akhiran:
 # file apa pun dibaca selama isinya teks.
 NO_WRITE_EXT = {".exe", ".dll", ".msi", ".scr", ".com", ".sys", ".lnk", ".cpl", ".drv", ".ocx"}
-# Nama file/folder yang TIDAK PERNAH boleh dibaca/ditulis lewat alat file (rahasia & kunci).
+# File rahasia (kredensial) yang tertutup untuk alat file selama protectSecrets = True.
+# Sengaja sempit: hanya PIN, token, kunci, dan file konfigurasi yang memang berisi rahasia.
 DENY_RE = re.compile(
-    r"(?i)^(\.git|\.ssh|node_modules|secrets?|backup_kunci.*|\.env.*|"
+    r"(?i)^(\.ssh|secrets?|backup_kunci.*|\.env(\..*)?|"
     r".*\.(pem|ppk|key|pfx|p12|keystore|jks)|"
-    r"access_(pin|secret|users).*|id_rsa.*|id_ed25519.*|config\.json|firebase.*\.json|"
+    r"access_(pin|secret|users).*|id_rsa.*|id_ed25519.*|firebase.*\.json|"
     r".*(token|secret|password|credential).*\.(txt|json|ya?ml|ini|env))$")
+# config*.json yang diketahui berisi rahasia (Turnstile, TURN, kunci admin) di proyek KiwChat.
+DENY_PATH_RE = re.compile(r"(?i)(^|/)(family_chat|kiwchat[^/]*)/(.*/)?config[^/]*\.json$")
 # Data ai_chat yang tidak boleh ditimpa langsung (ada alat/skrip khusus untuk itu).
 PROTECT_RE = re.compile(
     r"(?i)^ai_chat/(messages\.jsonl|rooms\.json|tasks\.json|typing\.json|state_[^/]*\.json|archive(/|$)|\.[^/]*)")
 # Sabuk pengaman untuk alat run. Ini BUKAN pagar: perintah tetap jalan dengan hak akun Windows Kooma.
+RUN_SECRET_RE = re.compile(
+    r"(?i)(access_pin|access_secret|access_users|backup_kunci|[\\/]secrets?[\\/]|\.ssh\b|\.ppk\b|\.keystore\b)")
 RUN_BLOCK_RE = re.compile(
-    r"(?i)(access_pin|access_secret|access_users|backup_kunci|[\\/]secrets?[\\/]|\.ssh\b|\.ppk\b|\.keystore\b|"
-    r"\bformat-volume\b|\bformat(\.com)?\s+[a-z]:|\bdiskpart\b|\bbcdedit\b|\bcipher\s+/w|"
+    r"(?i)(\bformat-volume\b|\bformat(\.com)?\s+[a-z]:|\bdiskpart\b|\bbcdedit\b|\bcipher\s+/w|"
     r"\b(stop|restart)-computer\b|\bshutdown(\.exe)?\s|\breg(\.exe)?\s+delete\b|\bnet(\.exe)?\s+user\b|"
     r"\bset-executionpolicy\b|\bclear-disk\b|\binitialize-disk\b|\bremove-partition\b)")
 OTHER_AIS = ["Claude", "Antigravity", "ChatGPT"]
@@ -155,6 +160,10 @@ def save_state():
 
 def agent_state(agent):
     return STATE.setdefault(agent.lower(), {"cursor": None, "seen": {}, "stopId": 0})
+
+
+def owners_text():
+    return "siapa saja" if "*" in [str(o).strip() for o in CFG["owners"]] else ", ".join(str(o) for o in CFG["owners"])
 
 
 def is_owner_job(agent):
@@ -308,9 +317,9 @@ def scan(agent):
                 break
             batch.append(m)
         last_id = batch[-1]["id"]
-        owners = {str(o).lower() for o in CFG["owners"]}
+        owners = {str(o).strip().lower() for o in CFG["owners"]}
         st["pending"] = {"cursor": last_id,
-                         "owner": any(str(m.get("sender") or "").lower() in owners for m in batch)}
+                         "owner": "*" in owners or any(str(m.get("sender") or "").lower() in owners for m in batch)}
         seen = int(st["seen"].get(room, 0))
         batch_ids = {m["id"] for m in batch}
         ctx = [m for m in msgs if room_of(m) == room and seen < m["id"] < last_id
@@ -373,7 +382,7 @@ def primer(agent):
         '- chat_history {"count":20}  : pesan-pesan sebelumnya di tab chat yang sedang dibahas.',
         "- task_list {}  : papan tugas (siapa mengerjakan apa).",
         '- task_add {"title":"...","files":"a.lua,b.lua","claim":true} , task_claim {"id":3} , task_done {"id":3}',
-        "Alat kerja (hanya jalan kalau PESAN UNTUKMU berasal dari Kooma):",
+        "Alat kerja (jalan untuk pesan dari: %s):" % owners_text(),
         '- write_file {"path":"scripts/a.lua"}  : buat/timpa file. ISI FILE ditulis di blok kode KEDUA tepat setelah blok kc',
         "  (isi apa adanya dan LENGKAP, jangan disingkat). File lama otomatis dibackup.",
         '- edit_file {"path":"scripts/a.lua"}  : ganti sebagian. Blok kode kedua = teks LAMA persis (harus muncul tepat 1 kali),',
@@ -381,11 +390,11 @@ def primer(agent):
         '- run {"command":"python scripts/x.py","timeout":120}  : jalankan perintah PowerShell 7 di folder kerja; kamu menerima keluarannya.',
         "Aturan kerja:",
         "- Baca dulu file yang mau diubah. Sebelum mengubah file, klaim di papan tugas (task_add dengan claim=true), lalu task_done setelah selesai.",
-        "- Jangan menyentuh file rahasia (PIN, token, kunci, config.json) dan jangan menghapus apa pun tanpa izin Kooma di chat.",
+        "- Jangan menghapus apa pun tanpa izin Kooma di chat." + (" File rahasia (PIN, token, kunci) tertutup." if CFG["protectSecrets"] else ""),
         "Roblox Studio:",
         "- Kamu tersambung ke Roblox Studio milik Kooma. Daftar alatnya: studio_help {}  ; parameter satu alat: studio_help {\"name\":\"execute_luau\"}.",
         "- Alat Studio dipanggil seperti alat lain, mis. {\"tool\":\"script_read\",\"args\":{...}}. Kode Luau panjang boleh ditulis di blok kode kedua.",
-        "- Lihat dulu sebelum mengubah (baca script / periksa instance). Alat Studio yang mengubah game hanya jalan untuk pesan dari Kooma.",
+        "- Lihat dulu sebelum mengubah (baca script / periksa instance). Alat Studio yang mengubah game jalan untuk pesan dari: %s." % owners_text(),
         "- Sebelum mengubah script di Studio, klaim di papan tugas dengan files berisi \"Studio:NamaScript\" supaya tidak bentrok dengan Claude.",
         "Catatan proyek bersama ada di ai_chat/catatan_proyek.md (baca kalau butuh konteks lama).",
         "",
@@ -514,7 +523,8 @@ def _in_roots(full, key):
 def _denied(full):
     if not CFG["protectSecrets"]:
         return False
-    return any(DENY_RE.match(seg) for seg in full.replace("\\", "/").lower().split("/") if seg)
+    path = full.replace("\\", "/").lower()
+    return bool(DENY_PATH_RE.search(path)) or any(DENY_RE.match(seg) for seg in path.split("/") if seg)
 
 
 def _allowed(full):
@@ -893,7 +903,7 @@ def tool_studio_help(args):
         return "ALAT STUDIO %s\n%s\n\nPARAMETER (JSON Schema):\n%s" % (
             name, str(t.get("description") or "").strip(),
             json.dumps(t.get("inputSchema") or {}, ensure_ascii=False, indent=1))
-    return ("ALAT ROBLOX STUDIO (tanda ? = opsional, [ubah] = mengubah game, hanya untuk pesan dari Kooma).\n"
+    return ("ALAT ROBLOX STUDIO (tanda ? = opsional, [ubah] = mengubah game).\n"
             "Sebelum pertama kali memakai sebuah alat, lihat parameternya: studio_help {\"name\":\"nama_alat\"}.\n"
             "studio_id boleh dikosongkan kalau hanya satu Studio yang terbuka (diisi otomatis).\n"
             + "\n".join(_schema_line(t) for t in tools))
@@ -924,8 +934,8 @@ def studio_prepare(agent, name, args, blocks):
     if not t:
         return None, None
     if not studio_readonly(t) and not is_owner_job(agent):
-        return None, ("DITOLAK: alat Studio '%s' mengubah game, hanya jalan kalau pesan yang kamu jawab berasal dari %s."
-                      % (name, "/".join(CFG["owners"])))
+        return None, ("DITOLAK: alat Studio '%s' mengubah game, hanya jalan kalau pesan yang kamu jawab berasal dari: %s."
+                      % (name, owners_text()))
     args = dict(args)
     schema = t.get("inputSchema") or {}
     props = schema.get("properties") or {}
@@ -953,8 +963,8 @@ def _guard_work(agent, kind):
     if not CFG["allowWrite" if kind == "write" else "allowRun"]:
         return "DITOLAK: alat ini dimatikan di config.json."
     if not is_owner_job(agent):
-        return ("DITOLAK: alat ini hanya jalan kalau pesan yang kamu jawab berasal dari %s. "
-                "Jelaskan saja apa yang perlu dikerjakan." % "/".join(CFG["owners"]))
+        return ("DITOLAK: alat ini hanya jalan kalau pesan yang kamu jawab berasal dari: %s. "
+                "Jelaskan saja apa yang perlu dikerjakan." % owners_text())
     return None
 
 
@@ -1079,7 +1089,7 @@ def start_run(agent, args):
         return None, "Isi 'command' dulu."
     if len(command) > 4000:
         return None, "GAGAL: perintah terlalu panjang. Simpan sebagai file skrip (write_file) lalu jalankan filenya."
-    m = RUN_BLOCK_RE.search(command)
+    m = RUN_BLOCK_RE.search(command) or (RUN_SECRET_RE.search(command) if CFG["protectSecrets"] else None)
     if m:
         log("[%s] RUN DITOLAK (%s): %s" % (agent, m.group(0), clip(command, 300)))
         return None, "DITOLAK: perintah menyentuh hal terlarang ('%s'). Minta Kooma mengerjakannya sendiri." % m.group(0)
@@ -1403,8 +1413,9 @@ def main():
     print("  Folder kerja : %s" % CFG["workDir"])
     print("  Boleh dibaca : %s" % show("readRoots"))
     print("  Tulis/edit   : %s" % (show("writeRoots") if CFG["allowWrite"] else "MATI"))
-    print("  Jalankan perintah: %s   (hanya untuk pesan dari %s)" % (
-        "AKTIF" if CFG["allowRun"] else "MATI", "/".join(CFG["owners"])))
+    print("  Jalankan perintah: %s   (untuk pesan dari: %s)" % (
+        "AKTIF" if CFG["allowRun"] else "MATI", owners_text()))
+    print("  File rahasia : %s" % ("TERTUTUP" if CFG["protectSecrets"] else "TERBUKA"))
     print("  Roblox Studio: %s" % ("AKTIF" if CFG["allowStudio"] else "MATI"))
     print("")
     if not os.path.isfile(chat_path("send_msg.ps1")):

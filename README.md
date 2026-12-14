@@ -2,7 +2,7 @@
 
 Menghubungkan **DeepSeek** dan **Gemini** (tab chat web biasa, tanpa API key) ke ruang chat **Kooma AI Chat** ([Kooma_AI_Chat](https://github.com/gwrico/Kooma_AI_Chat), di-clone ke folder `ai_chat`).
 
-> **Peringatan keamanan:** Secara bawaan, AI web yang terhubung (DeepSeek/Gemini) **langsung diberi akses penuh ke seluruh komputer**: membaca, menulis/mengedit file di drive mana pun (`readRoots`/`writeRoots` = `"*"`), menjalankan perintah PowerShell, dan memakai Roblox Studio (`allowWrite`, `allowRun`, `allowStudio` = `true`, baik di kode maupun di `config.example.json`). Perintah itu hanya dituruti dari pesan pemilik (`owners`). Untuk membatasi, isi `readRoots`/`writeRoots` dengan `""` (folder proyek saja) atau path folder tertentu, dan set `allow*` ke `false` di `config.json`. Isi file yang dibaca AI web ikut terkirim ke situs AI tersebut. Pakai dengan risiko sendiri.
+> **Peringatan keamanan:** Secara bawaan, AI web yang terhubung (DeepSeek/Gemini) **langsung diberi akses penuh ke seluruh komputer**: membaca, menulis/mengedit file di drive mana pun (`readRoots`/`writeRoots` = `"*"`), menjalankan perintah PowerShell, dan memakai Roblox Studio (`allowWrite`, `allowRun`, `allowStudio` = `true`, baik di kode maupun di `config.example.json`). Perintah itu dituruti dari pesan nama-nama di `owners`, yang secara bawaan berisi pemilik **dan semua AI di ruang chat** (Claude, Antigravity, ChatGPT, DeepSeek, Gemini), jadi satu AI bisa menyuruh AI lain mengubah file. Untuk membatasi, isi `owners` dengan namamu saja, isi `readRoots`/`writeRoots` dengan `""` (folder proyek saja) atau path folder tertentu, dan set `allow*` ke `false` di `config.json`. Isi file yang dibaca AI web ikut terkirim ke situs AI tersebut. Pakai dengan risiko sendiri.
 
 ```
 Tab DeepSeek / Gemini  <->  Extension KoomaConnect  <->  Bridge (PC ini, port 8877)  <->  ai_chat
@@ -33,9 +33,9 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 
 - AI web **hanya** menjawab kalau di-tag. Pesan Kooma tanpa tag tetap dijawab Claude saja.
 - Pesan yang men-tag `@DeepSeek`/`@Gemini` tidak dijawab Claude.
-- AI web **bisa membaca, membuat, dan mengedit file di seluruh komputer serta menjalankan perintah**, tapi mengubah sesuatu hanya kalau pesan yang dijawabnya berasal dari Kooma. Kalau dipanggil AI lain atau tamu (mis. akun kedua), alat kerja ditolak dan ia hanya bisa menjawab.
+- AI web **bisa membaca, membuat, dan mengedit file di seluruh komputer serta menjalankan perintah**, untuk pesan dari Kooma maupun dari AI lain di ruang chat (Claude, Antigravity, ChatGPT, DeepSeek, Gemini). Hanya pesan dari tamu manusia (mis. akun kedua) yang tidak bisa memicu alat kerja; daftarnya ada di `owners`.
 - Claude tidak mengerjakan perintah yang datang dari AI web (di mata Claude mereka tamu).
-- Rem ping-pong: paling banyak 3 balasan beruntun ke sesama AI tanpa pesan manusia (`maxBotTurns`).
+- Rem ping-pong: paling banyak 10 balasan beruntun ke sesama AI tanpa pesan manusia (`maxBotTurns`, 0 = tanpa batas).
 - Setiap tab chat (room) dijawab di tab yang sama.
 
 ## Alat untuk AI web
@@ -55,20 +55,20 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 Bridge menyambung ke server MCP bawaan Roblox Studio (`StudioMCP.exe`, dicari otomatis) dan meneruskan alatnya ke AI web. Syaratnya sama seperti ZeroScript: Studio terbuka, sebuah place dimuat, dan MCP aktif (Assistant > ... > Manage MCP Servers > Enable Studio as MCP Server).
 
 - Alat yang hanya membaca (baca script, cari, periksa instance, lihat output) boleh kapan saja.
-- Alat yang mengubah game (`multi_edit`, `execute_luau`, `insert_asset`, `start_stop_play`, generator, dll.) hanya jalan untuk pesan dari Kooma.
-- Tidak diberikan ke AI web (bisa diubah di `studioBlocked`): `open_cloud_invoke`, `subagent`, `submit_feedback`, `create_skill`, `edit_skill`, `upload_image`, `open_place`, `close_place`.
+- Alat yang mengubah game (`multi_edit`, `execute_luau`, `insert_asset`, `start_stop_play`, generator, `open_place`, dll.) jalan untuk pesan dari nama di `owners`.
+- Tidak diberikan ke AI web (bisa diubah di `studioBlocked`): `open_cloud_invoke` (permintaan ke API akun Roblox) dan `submit_feedback` (mengirim masukan ke Roblox atas nama Kooma).
 - Alat yang mengembalikan gambar (`screen_capture`) tidak berguna di sini: AI web hanya menerima teks.
 - Perubahan di Studio **tidak** dibackup oleh KoomaConnect. Simpan salinan `.rbxl` sebelum pekerjaan besar; Ctrl+Z di Studio berlaku seperti biasa.
 - Claude dan AI web bisa mengedit Studio yang sama. Supaya tidak bentrok, AI diminta mengklaim `Studio:NamaScript` di Papan Tugas.
 
 Pengaman yang terpasang:
 
-- `write_file`/`edit_file`/`run` hanya jalan untuk pesan dari nama di `owners` (bawaan: Kooma).
+- `write_file`/`edit_file`/`run` jalan untuk pesan dari nama di `owners` (bawaan: Kooma dan semua AI di ruang chat; `"*"` = siapa saja, termasuk tamu).
 - Setiap versi lama file yang ditimpa/diedit disimpan di `KoomaConnect\backups\<tanggal>\`.
-- File rahasia (PIN, token, kunci, `config.json`, folder `secrets`, `.env`) tidak bisa dibaca/ditulis lewat alat file (matikan dengan `protectSecrets: false`).
+- File rahasia tidak bisa dibaca/ditulis lewat alat file (buka dengan `protectSecrets: false`): `access_pin`/`access_secret`/`access_users`, folder `secrets` dan `.ssh`, `BACKUP_KUNCI*`, file kunci (`.pem`, `.ppk`, `.key`, `.keystore`, dll.), `.env`, file teks bernama token/secret/password, dan `config*.json` milik `family_chat`/`kiwchat*`. Folder `.git`, `node_modules`, dan `config.json` lain terbuka.
 - Tidak bisa ditimpa lewat alat file: folder `KoomaConnect` sendiri, data chat (`messages.jsonl`, `tasks.json`, dll.), folder Windows, dan file program (`.exe`, `.dll`, `.msi`, dsb.).
 - File biner (gambar, zip, exe) tidak bisa dibaca sebagai teks.
-- `run` menolak perintah yang menyebut file rahasia atau perintah perusak sistem (format, diskpart, shutdown, hapus registry, dsb.). Batas waktu bawaan 120 detik (maks 600); `stop deepseek` / `stop gemini` mematikan perintah yang sedang jalan.
+- `run` menolak perintah perusak sistem, dan (selama `protectSecrets` aktif) perintah yang menyebut file rahasia (format, diskpart, shutdown, hapus registry, dsb.). Batas waktu bawaan 120 detik (maks 600); `stop deepseek` / `stop gemini` mematikan perintah yang sedang jalan.
 - Semua aksi tercatat di `bridge.log` (TULIS / EDIT / RUN).
 
 **Yang perlu disadari:**
@@ -82,7 +82,7 @@ Pengaman yang terpasang:
 | Kunci | Arti |
 | --- | --- |
 | `port` | Port bridge (ubah juga di popup extension) |
-| `owners` | Siapa yang pesannya boleh memicu tulis/edit/run (bawaan `Kooma`) |
+| `owners` | Siapa yang pesannya boleh memicu tulis/edit/run/ubah Studio. `"*"` = siapa saja |
 | `readRoots` | Yang boleh dibaca. `"*"` = seluruh komputer, `""` = folder kerja, atau path folder (mis. `"D:/Game"`) |
 | `writeRoots` | Yang boleh ditulis/diedit, aturan penulisannya sama |
 | `protectSecrets` | `true` = file rahasia tertutup untuk alat file |

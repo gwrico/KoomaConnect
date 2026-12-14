@@ -5,7 +5,12 @@
     "Gemini"
   ],
   "owners": [
-    "Kooma"
+    "Kooma",
+    "Claude",
+    "Antigravity",
+    "ChatGPT",
+    "DeepSeek",
+    "Gemini"
   ],
   "readRoots": [
     "*"
@@ -21,17 +26,11 @@
   "studioTimeout": 180,
   "studioBlocked": [
     "open_cloud_invoke",
-    "subagent",
-    "submit_feedback",
-    "create_skill",
-    "edit_skill",
-    "upload_image",
-    "open_place",
-    "close_place"
+    "submit_feedback"
   ],
   "maxFileChars": 24000,
   "contextMessages": 12,
-  "maxBotTurns": 3,
-  "maxToolSteps": 12,
+  "maxBotTurns": 10,
+  "maxToolSteps": 40,
   "allowedExtensionIds": []
 }
