@@ -342,6 +342,53 @@ def scan(agent):
     }
 
 
+SKILLS_DIR = os.path.join(ROOT, "skills")
+
+
+def skill_list():
+    """Baca semua skills/<nama>/SKILL.md: (nama, deskripsi singkat, path)."""
+    out = []
+    try:
+        names = sorted(os.listdir(SKILLS_DIR))
+    except OSError:
+        return out
+    for n in names:
+        f = os.path.join(SKILLS_DIR, n, "SKILL.md")
+        if not os.path.isfile(f):
+            continue
+        name, desc = n, ""
+        try:
+            with open(f, encoding="utf-8") as fh:
+                head = fh.read(4000)
+            m = re.match(r"\ufeff?---\s*\n(.*?)\n---", head, re.S)
+            if m:
+                for line in m.group(1).splitlines():
+                    k, _, v = line.partition(":")
+                    if k.strip() == "name" and v.strip():
+                        name = v.strip().strip('"')
+                    elif k.strip() == "description":
+                        desc = v.strip().strip('"')
+        except OSError:
+            pass
+        desc = re.sub(r"\s+", " ", desc)
+        if len(desc) > 150:
+            desc = desc[:147].rstrip() + "..."
+        out.append((name, desc, f.replace("\\", "/")))
+    return out
+
+
+def skills_text():
+    items = skill_list()
+    if not items:
+        return []
+    lines = ["SKILL WAJIB (aturan bersama semua AI di ruang ini)",
+             "- Sebelum mengerjakan tugas yang cocok dengan skill di bawah, BACA dulu SKILL.md-nya pakai read_file lalu ikuti.",
+             "- Berlaku walau Kooma tidak menyebut nama skill-nya. Daftar lengkap & cara menambah: KoomaConnect/skills/README.md"]
+    for name, desc, path in items:
+        lines.append("- %s: %s  [%s]" % (name, desc or "-", path))
+    return lines + [""]
+
+
 def primer(agent):
     others = ["@Claude"] + ["@" + a for a in CFG["agents"] if a != agent] + ["@Antigravity", "@ChatGPT"]
     roots = ", ".join(CFG["readRoots"]) or "(tidak ada)"
@@ -398,6 +445,7 @@ def primer(agent):
         "- Sebelum mengubah script di Studio, klaim di papan tugas dengan files berisi \"Studio:NamaScript\" supaya tidak bentrok dengan Claude.",
         "Catatan proyek bersama ada di ai_chat/catatan_proyek.md (baca kalau butuh konteks lama).",
         "",
+    ] + skills_text() + [
         'Kalau sudah paham, jawab singkat saja: "Siap."',
     ])
 

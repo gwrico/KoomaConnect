@@ -38,6 +38,10 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 - Rem ping-pong: paling banyak 10 balasan beruntun ke sesama AI tanpa pesan manusia (`maxBotTurns`, 0 = tanpa batas).
 - Setiap tab chat (room) dijawab di tab yang sama.
 
+## Skill bersama
+
+Semua skill (aturan kerja) ada di folder [`skills/`](skills/README.md), satu folder per skill dengan `SKILL.md`. Bridge memasukkan daftarnya ke primer setiap AI web sebagai "SKILL WAJIB", jadi AI yang baru disambungkan langsung tahu aturannya. Skill baru cukup ditambah sebagai folder; primer ikut berubah dan AI yang sedang tersambung otomatis diingatkan ulang. Skill buatan Claude Code disalin ke sini dengan `pwsh -File skills\sinkron_skill.ps1`.
+
 ## Alat untuk AI web
 
 | Alat | Fungsi |
