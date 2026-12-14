@@ -29,7 +29,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE)                      # folder KoomaConnect
 DEFAULT_WORK = os.path.dirname(ROOT)              # mis. D:\Proyek
@@ -39,11 +39,13 @@ DEFAULTS = {
     "aiChatDir": "",          # kosong = <workDir>/ai_chat
     "workDir": "",            # kosong = folder di atas KoomaConnect
     "agents": ["DeepSeek", "Gemini"],
-    # Folder/file (relatif ke workDir) yang BOLEH dibaca AI web. "" = seluruh workDir.
-    # Isi file yang dibaca dikirim ke situs AI itu.
-    "readRoots": [""],
-    # Folder yang BOLEH ditulis/diedit AI web. "" = seluruh workDir.
-    "writeRoots": [""],
+    # Yang BOLEH dibaca AI web. "*" = seluruh komputer, "" = folder kerja (workDir),
+    # atau path folder (relatif ke workDir, atau lengkap seperti "D:/Game"). Isi file dikirim ke situs AI itu.
+    "readRoots": ["*"],
+    # Yang BOLEH ditulis/diedit AI web (aturan penulisan sama dengan readRoots).
+    "writeRoots": ["*"],
+    # True = file rahasia (PIN, token, kunci, config.json, .env, folder secrets) tertutup untuk alat file.
+    "protectSecrets": True,
     "allowWrite": True,       # alat write_file / edit_file
     "allowRun": True,         # alat run (perintah PowerShell)
     "owners": ["Kooma"],      # tulis/edit/run hanya jalan kalau pesannya dari orang ini
@@ -62,8 +64,9 @@ DEFAULTS = {
     "pwsh": "",               # kosong = cari 'pwsh' di PATH
 }
 
-TEXT_EXT = {".lua", ".luau", ".txt", ".md", ".json", ".js", ".ts", ".css", ".html", ".htm",
-            ".ps1", ".py", ".csv", ".xml", ".yml", ".yaml", ".toml", ".bat", ".sh", ".ini", ".log"}
+# Akhiran yang tidak boleh DITULIS AI web (program/biner). Membaca tidak dibatasi akhiran:
+# file apa pun dibaca selama isinya teks.
+NO_WRITE_EXT = {".exe", ".dll", ".msi", ".scr", ".com", ".sys", ".lnk", ".cpl", ".drv", ".ocx"}
 # Nama file/folder yang TIDAK PERNAH boleh dibaca/ditulis lewat alat file (rahasia & kunci).
 DENY_RE = re.compile(
     r"(?i)^(\.git|\.ssh|node_modules|secrets?|backup_kunci.*|\.env.*|"
@@ -362,10 +365,11 @@ def primer(agent):
         "```",
         "Hasilnya datang di pesanku berikutnya. Satu alat per balasan, paling banyak %d alat per pesan." % CFG["maxToolSteps"],
         "Setelah selesai, tulis jawaban akhir sebagai teks biasa (tanpa blok kc): apa yang kamu kerjakan, file yang berubah, hasilnya.",
-        "Semua path relatif terhadap folder kerja %s (pakai garis miring, tanpa ..)." % CFG["workDir"],
+        "Path boleh relatif terhadap folder kerja %s, atau path lengkap (contoh: D:/Game/x.txt). Pakai garis miring." % CFG["workDir"].replace("\\", "/"),
+        "Boleh dibaca: %s. Boleh ditulis/diedit: %s." % (_roots_text("readRoots"), _roots_text("writeRoots")),
         "Alat baca:",
         '- list_dir  {"path":"docs"}  : lihat isi folder. Path kosong = folder kerja.',
-        '- read_file {"path":"docs/x.md","offset":0}  : baca file teks.',
+        '- read_file {"path":"docs/x.md","offset":0}  : baca file apa pun yang isinya teks (akhiran bebas, termasuk .gitignore).',
         '- chat_history {"count":20}  : pesan-pesan sebelumnya di tab chat yang sedang dibahas.',
         "- task_list {}  : papan tugas (siapa mengerjakan apa).",
         '- task_add {"title":"...","files":"a.lua,b.lua","claim":true} , task_claim {"id":3} , task_done {"id":3}',
@@ -465,110 +469,146 @@ def set_typing(agent, on):
 
 
 # ───────────────────────── alat ─────────────────────────
-def _rel_clean(path):
-    p = str(path or "").replace("\\", "/").strip().strip("/")
-    p = re.sub(r"/+", "/", p)
-    if p in ("", "."):
-        return ""
-    if ":" in p or p.startswith("~") or any(seg in ("..", ".") for seg in p.split("/")):
-        raise ValueError("path tidak valid (pakai path relatif, tanpa ..)")
-    return p
+def _norm(p):
+    return os.path.normcase(os.path.realpath(p))
 
 
-def _clean_roots(key):
-    return [_rel_clean(r) for r in CFG[key]]
+def _inside(full, base):
+    try:
+        return os.path.commonpath([_norm(full), _norm(base)]) == _norm(base)
+    except ValueError:            # beda drive
+        return False
 
 
-def _denied(rel):
-    return any(DENY_RE.match(seg) for seg in rel.lower().split("/"))
+def _locate(path):
+    """Path dari AI (relatif ke folder kerja, atau lengkap) -> (path lengkap, nama untuk ditampilkan)."""
+    p = str(path or "").strip().strip('"').replace("\\", "/")
+    if p in ("", ".", "/") and not os.path.isabs(p):
+        p = ""
+    if "\0" in p or any(seg == ".." for seg in p.split("/")):
+        raise ValueError("path tidak valid (tanpa ..)")
+    full = os.path.realpath(p if os.path.isabs(p) else os.path.join(CFG["workDir"], *[x for x in p.split("/") if x]))
+    return full, _show(full)
 
 
-def _in_roots(rel, key):
-    rl = rel.lower()
-    for root in _clean_roots(key):
-        r = root.lower()
-        if r == "" or rl == r or rl.startswith(r + "/"):
+def _show(full):
+    work = os.path.realpath(CFG["workDir"])
+    if _inside(full, work):
+        rel = os.path.relpath(full, work).replace("\\", "/")
+        return "" if rel == "." else rel
+    return full.replace("\\", "/")
+
+
+def _root_path(root):
+    r = str(root or "").strip().replace("\\", "/")
+    return os.path.realpath(r if os.path.isabs(r) else os.path.join(CFG["workDir"], *[x for x in r.split("/") if x]))
+
+
+def _in_roots(full, key):
+    for root in CFG[key]:
+        if str(root).strip() == "*" or _inside(full, _root_path(root)):
             return True
     return False
 
 
-def _allowed(rel):
-    return not _denied(rel) and _in_roots(rel, "readRoots")
-
-
-def _kc_rel():
-    try:
-        return os.path.relpath(os.path.realpath(ROOT), os.path.realpath(CFG["workDir"])).replace("\\", "/").lower()
-    except ValueError:
-        return "\0"
-
-
-def _writable(rel):
-    rl = rel.lower()
-    kc = _kc_rel()
-    if _denied(rel) or PROTECT_RE.match(rl) or rl == kc or rl.startswith(kc + "/"):
+def _denied(full):
+    if not CFG["protectSecrets"]:
         return False
-    return _in_roots(rel, "writeRoots")
+    return any(DENY_RE.match(seg) for seg in full.replace("\\", "/").lower().split("/") if seg)
 
 
-def _resolve(rel):
+def _allowed(full):
+    return not _denied(full) and _in_roots(full, "readRoots")
+
+
+def _writable(full):
+    if _denied(full) or _inside(full, ROOT):          # folder KoomaConnect sendiri tidak boleh diubah
+        return False
+    sysroot = os.environ.get("SystemRoot")
+    if os.name == "nt" and sysroot and _inside(full, sysroot):   # folder Windows
+        return False
     work = os.path.realpath(CFG["workDir"])
-    full = os.path.realpath(os.path.join(work, *rel.split("/")))
-    if os.path.commonpath([work, full]) != work:
-        raise ValueError("path di luar folder kerja")
-    return full
+    if _inside(full, work) and PROTECT_RE.match(os.path.relpath(full, work).replace("\\", "/").lower()):
+        return False
+    return _in_roots(full, "writeRoots")
+
+
+def _roots_text(key):
+    names = {"*": "seluruh komputer", "": "folder kerja"}
+    return ", ".join(names.get(str(r).strip(), str(r)) for r in CFG[key]) or "-"
+
+
+def _decode(raw):
+    """Bytes -> teks, atau None kalau isinya bukan teks (biner)."""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    if b"\x00" in raw[:8192]:
+        return None
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return raw.decode("cp1252", "replace")
 
 
 def tool_list_dir(args):
-    rel = _rel_clean(args.get("path"))
-    if rel == "" and "" not in _clean_roots("readRoots"):
-        return "Folder/file yang boleh dibaca:\n" + "\n".join("- " + r for r in _clean_roots("readRoots"))
-    if rel and not _allowed(rel):
-        return "DITOLAK: '%s' tidak termasuk folder yang boleh dibaca." % rel
-    full = _resolve(rel)
+    full, name = _locate(args.get("path"))
+    if not _allowed(full):
+        return "DITOLAK: '%s' tidak boleh dibaca (rahasia, atau di luar yang diizinkan: %s)." % (name, _roots_text("readRoots"))
     if not os.path.isdir(full):
-        return "Bukan folder: " + rel
+        return "Bukan folder: " + (name or "folder kerja")
     rows = []
-    for name in sorted(os.listdir(full), key=str.lower):
-        if DENY_RE.match(name.lower()):
+    try:
+        entries = sorted(os.listdir(full), key=str.lower)
+    except OSError as e:
+        return "GAGAL membuka folder: %s" % e
+    for entry in entries:
+        p = os.path.join(full, entry)
+        if _denied(p):
             continue
-        p = os.path.join(full, name)
         if os.path.isdir(p):
-            rows.append("[folder] %s/" % name)
+            rows.append("[folder] %s/" % entry)
         else:
             try:
-                rows.append("%s  (%d byte)" % (name, os.path.getsize(p)))
+                rows.append("%s  (%d byte)" % (entry, os.path.getsize(p)))
             except OSError:
                 pass
-        if len(rows) >= 300:
-            rows.append("…(dipotong di 300 entri)")
+        if len(rows) >= 400:
+            rows.append("…(dipotong di 400 entri)")
             break
-    return "Isi %s:\n%s" % (rel or "folder kerja", "\n".join(rows) or "(kosong)")
+    return "Isi %s:\n%s" % (name or "folder kerja", "\n".join(rows) or "(kosong)")
 
 
 def tool_read_file(args):
-    rel = _rel_clean(args.get("path"))
-    if not rel:
+    full, name = _locate(args.get("path"))
+    if not name:
         return "Isi 'path' dulu."
-    if not _allowed(rel):
-        return "DITOLAK: '%s' tidak termasuk file yang boleh dibaca." % rel
-    full = _resolve(rel)
+    if not _allowed(full):
+        return "DITOLAK: '%s' tidak boleh dibaca (rahasia, atau di luar yang diizinkan: %s)." % (name, _roots_text("readRoots"))
+    if os.path.isdir(full):
+        return "'%s' adalah folder. Pakai list_dir." % name
     if not os.path.isfile(full):
-        return "File tidak ditemukan: " + rel
-    if os.path.splitext(full)[1].lower() not in TEXT_EXT:
-        return "DITOLAK: hanya file teks (%s)." % " ".join(sorted(TEXT_EXT))
+        return "File tidak ditemukan: " + name
     size = os.path.getsize(full)
-    if size > 3_000_000:
-        return "File terlalu besar (%d byte)." % size
-    with open(full, "rb") as f:
-        text = f.read().decode("utf-8-sig", "replace")
+    if size > 20_000_000:
+        return "File terlalu besar untuk dibaca sebagai teks (%d byte)." % size
+    try:
+        with open(full, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        return "GAGAL membaca: %s" % e
+    text = _decode(raw)
+    if text is None:
+        return "File %s berisi data biner (%d byte), bukan teks, jadi tidak bisa ditampilkan." % (name, size)
     try:
         off = max(0, int(args.get("offset") or 0))
     except Exception:
         off = 0
     lim = int(CFG["maxFileChars"])
     part = text[off:off + lim]
-    head = "FILE %s (%d huruf, menampilkan %d-%d)" % (rel, len(text), off, off + len(part))
+    head = "FILE %s (%d huruf, menampilkan %d-%d)" % (name, len(text), off, off + len(part))
     tail = ""
     if off + len(part) < len(text):
         tail = "\n…[masih ada lanjutan: panggil read_file lagi dengan offset %d]" % (off + len(part))
@@ -919,21 +959,25 @@ def _guard_work(agent, kind):
 
 
 def _target(args):
-    rel = _rel_clean(args.get("path"))
-    if not rel:
+    full, name = _locate(args.get("path"))
+    if not name:
         raise ValueError("isi 'path' dulu")
-    if not _writable(rel):
-        raise ValueError("'%s' tidak boleh ditulis (file rahasia/terlindungi atau di luar folder yang diizinkan)" % rel)
-    if os.path.splitext(rel)[1].lower() not in TEXT_EXT:
-        raise ValueError("hanya file teks (%s)" % " ".join(sorted(TEXT_EXT)))
-    return rel, _resolve(rel)
+    if not _writable(full):
+        raise ValueError("'%s' tidak boleh ditulis (rahasia/terlindungi, atau di luar yang diizinkan: %s)"
+                         % (name, _roots_text("writeRoots")))
+    if os.path.splitext(full)[1].lower() in NO_WRITE_EXT:
+        raise ValueError("file program (%s) tidak boleh ditulis" % os.path.splitext(full)[1].lower())
+    if os.path.isdir(full):
+        raise ValueError("'%s' adalah folder" % name)
+    return name, full
 
 
 def _save(rel, full, text, old_bytes):
     """Tulis teks (UTF-8) dengan gaya baris file lama; file lama dibackup dulu."""
     if old_bytes is not None:
         # setiap versi lama disimpan: backups/<tanggal>/<path>.<jam>
-        dst = os.path.join(ROOT, "backups", time.strftime("%Y%m%d"), *rel.split("/"))
+        dst = os.path.join(ROOT, "backups", time.strftime("%Y%m%d"),
+                           *[re.sub(r'[:*?"<>|]', "_", x) for x in rel.split("/") if x])
         dst += "." + time.strftime("%H%M%S") + "-%03d" % (time.time_ns() // 1_000_000 % 1000)
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         with open(dst, "wb") as f:
@@ -957,7 +1001,7 @@ def _save(rel, full, text, old_bytes):
 def _old(full):
     if not os.path.isfile(full):
         return None
-    if os.path.getsize(full) > 3_000_000:
+    if os.path.getsize(full) > 20_000_000:
         raise ValueError("file terlalu besar")
     with open(full, "rb") as f:
         return f.read()
@@ -994,7 +1038,10 @@ def tool_edit_file(args, blocks, agent):
     raw = _old(full)
     if raw is None:
         return "GAGAL: file tidak ditemukan: " + rel
-    text = raw.decode("utf-8-sig", "replace").replace("\r\n", "\n")
+    text = _decode(raw)
+    if text is None:
+        return "GAGAL: %s berisi data biner, tidak bisa diedit sebagai teks." % rel
+    text = text.replace("\r\n", "\n")
     old_s = old_s.replace("\r\n", "\n")
     n = text.count(old_s) if old_s else 0
     if n != 1:
@@ -1198,6 +1245,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {
                 "ok": True, "name": "KoomaConnect", "version": VERSION, "agents": CFG["agents"],
                 "aiChat": os.path.isfile(chat_path("send_msg.ps1")),
+                "read": _roots_text("readRoots"), "write": _roots_text("writeRoots"),
                 "pwsh": bool(CFG["pwsh"]),
             })
         self._json(404, {"error": "tidak ada"})
@@ -1351,7 +1399,7 @@ def main():
     print("  KoomaConnect Bridge v%s" % VERSION)
     print("  ai_chat : %s" % CFG["aiChatDir"])
     print("  AI web  : %s" % ", ".join(CFG["agents"]))
-    show = lambda key: ", ".join(r or "(seluruh folder kerja)" for r in CFG[key]) or "-"
+    show = _roots_text
     print("  Folder kerja : %s" % CFG["workDir"])
     print("  Boleh dibaca : %s" % show("readRoots"))
     print("  Tulis/edit   : %s" % (show("writeRoots") if CFG["allowWrite"] else "MATI"))

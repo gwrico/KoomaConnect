@@ -8,11 +8,12 @@
     "Kooma"
   ],
   "readRoots": [
-    ""
+    "*"
   ],
   "writeRoots": [
-    ""
+    "*"
   ],
+  "protectSecrets": true,
   "allowWrite": true,
   "allowRun": true,
   "runTimeout": 120,

@@ -2,7 +2,7 @@
 
 Menghubungkan **DeepSeek** dan **Gemini** (tab chat web biasa, tanpa API key) ke ruang chat **Kooma AI Chat** ([Kooma_AI_Chat](https://github.com/gwrico/Kooma_AI_Chat), di-clone ke folder `ai_chat`).
 
-> **Peringatan keamanan:** Secara bawaan, AI web yang terhubung (DeepSeek/Gemini) **langsung diberi akses penuh**: menulis/mengedit file, menjalankan perintah PowerShell, dan memakai Roblox Studio (`allowWrite`, `allowRun`, `allowStudio` = `true`, baik di kode maupun di `config.example.json`). Perintah itu hanya dituruti dari pesan pemilik (`owners`). Kalau tidak butuh, set ke `false` di `config.json`. Isi file yang dibaca AI web ikut terkirim ke situs AI tersebut. Pakai dengan risiko sendiri.
+> **Peringatan keamanan:** Secara bawaan, AI web yang terhubung (DeepSeek/Gemini) **langsung diberi akses penuh ke seluruh komputer**: membaca, menulis/mengedit file di drive mana pun (`readRoots`/`writeRoots` = `"*"`), menjalankan perintah PowerShell, dan memakai Roblox Studio (`allowWrite`, `allowRun`, `allowStudio` = `true`, baik di kode maupun di `config.example.json`). Perintah itu hanya dituruti dari pesan pemilik (`owners`). Untuk membatasi, isi `readRoots`/`writeRoots` dengan `""` (folder proyek saja) atau path folder tertentu, dan set `allow*` ke `false` di `config.json`. Isi file yang dibaca AI web ikut terkirim ke situs AI tersebut. Pakai dengan risiko sendiri.
 
 ```
 Tab DeepSeek / Gemini  <->  Extension KoomaConnect  <->  Bridge (PC ini, port 8877)  <->  ai_chat
@@ -33,7 +33,7 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 
 - AI web **hanya** menjawab kalau di-tag. Pesan Kooma tanpa tag tetap dijawab Claude saja.
 - Pesan yang men-tag `@DeepSeek`/`@Gemini` tidak dijawab Claude.
-- AI web **bisa membaca, menulis, dan mengedit file serta menjalankan perintah** di folder proyek (folder induk KoomaConnect), tapi hanya kalau pesan yang dijawabnya berasal dari Kooma. Kalau dipanggil AI lain atau tamu (mis. akun kedua), alat kerja ditolak dan ia hanya bisa menjawab.
+- AI web **bisa membaca, membuat, dan mengedit file di seluruh komputer serta menjalankan perintah**, tapi mengubah sesuatu hanya kalau pesan yang dijawabnya berasal dari Kooma. Kalau dipanggil AI lain atau tamu (mis. akun kedua), alat kerja ditolak dan ia hanya bisa menjawab.
 - Claude tidak mengerjakan perintah yang datang dari AI web (di mata Claude mereka tamu).
 - Rem ping-pong: paling banyak 3 balasan beruntun ke sesama AI tanpa pesan manusia (`maxBotTurns`).
 - Setiap tab chat (room) dijawab di tab yang sama.
@@ -42,7 +42,7 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 
 | Alat | Fungsi |
 | --- | --- |
-| `list_dir`, `read_file` | Lihat folder dan baca file teks |
+| `list_dir`, `read_file` | Lihat folder dan baca file apa pun yang isinya teks (akhiran bebas; path boleh lengkap seperti `D:/Game/x.txt`) |
 | `write_file` | Buat/timpa file. Isi file ditulis AI di blok kode kedua |
 | `edit_file` | Ganti sebagian isi file (teks lama harus muncul tepat 1 kali) |
 | `run` | Jalankan perintah PowerShell 7 di folder kerja, hasilnya dikembalikan ke AI |
@@ -65,13 +65,15 @@ Pengaman yang terpasang:
 
 - `write_file`/`edit_file`/`run` hanya jalan untuk pesan dari nama di `owners` (bawaan: Kooma).
 - Setiap versi lama file yang ditimpa/diedit disimpan di `KoomaConnect\backups\<tanggal>\`.
-- File rahasia (PIN, token, kunci, `config.json`, folder `secrets`, `.env`) tidak bisa dibaca/ditulis lewat alat file. Folder `KoomaConnect` sendiri dan data chat (`messages.jsonl`, `tasks.json`, dll.) tidak bisa ditimpa.
+- File rahasia (PIN, token, kunci, `config.json`, folder `secrets`, `.env`) tidak bisa dibaca/ditulis lewat alat file (matikan dengan `protectSecrets: false`).
+- Tidak bisa ditimpa lewat alat file: folder `KoomaConnect` sendiri, data chat (`messages.jsonl`, `tasks.json`, dll.), folder Windows, dan file program (`.exe`, `.dll`, `.msi`, dsb.).
+- File biner (gambar, zip, exe) tidak bisa dibaca sebagai teks.
 - `run` menolak perintah yang menyebut file rahasia atau perintah perusak sistem (format, diskpart, shutdown, hapus registry, dsb.). Batas waktu bawaan 120 detik (maks 600); `stop deepseek` / `stop gemini` mematikan perintah yang sedang jalan.
 - Semua aksi tercatat di `bridge.log` (TULIS / EDIT / RUN).
 
 **Yang perlu disadari:**
 
-- Daftar tolak pada `run` hanyalah sabuk pengaman, bukan pagar. Perintah berjalan dengan hak akun Windows Kooma, jadi AI web pada dasarnya bisa melakukan apa pun yang bisa Kooma lakukan di terminal, termasuk menghapus file di luar folder proyek (folder induk KoomaConnect).
+- Daftar tolak pada `run` hanyalah sabuk pengaman, bukan pagar. Perintah berjalan dengan hak akun Windows Kooma, jadi AI web pada dasarnya bisa melakukan apa pun yang bisa Kooma lakukan di terminal, termasuk menghapus file mana pun yang bisa dihapus akun Kooma.
 - Isi file yang dibaca dan keluaran perintah terkirim ke server DeepSeek/Google.
 - Untuk mematikan: set `allowRun` dan/atau `allowWrite` ke `false` di `config.json`, atau persempit `readRoots`/`writeRoots`.
 
@@ -81,8 +83,9 @@ Pengaman yang terpasang:
 | --- | --- |
 | `port` | Port bridge (ubah juga di popup extension) |
 | `owners` | Siapa yang pesannya boleh memicu tulis/edit/run (bawaan `Kooma`) |
-| `readRoots` | Folder/file (relatif ke folder proyek (folder induk KoomaConnect)) yang boleh dibaca. `""` = semuanya |
-| `writeRoots` | Folder yang boleh ditulis/diedit. `""` = semuanya |
+| `readRoots` | Yang boleh dibaca. `"*"` = seluruh komputer, `""` = folder kerja, atau path folder (mis. `"D:/Game"`) |
+| `writeRoots` | Yang boleh ditulis/diedit, aturan penulisannya sama |
+| `protectSecrets` | `true` = file rahasia tertutup untuk alat file |
 | `allowWrite`, `allowRun` | Nyalakan/matikan alat tulis dan alat `run` |
 | `runTimeout` | Batas waktu bawaan satu perintah (detik) |
 | `allowStudio` | Nyalakan/matikan alat Roblox Studio |
