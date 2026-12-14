@@ -29,8 +29,16 @@
     "submit_feedback"
   ],
   "maxFileChars": 24000,
+  "contextBudget": {
+    "Gemini": 0,
+    "DeepSeek": 0
+  },
   "contextMessages": 12,
-  "maxBotTurns": 10,
-  "maxToolSteps": 40,
+  "maxBotTurns": 3,
+  "maxToolSteps": 12,
+  "stepDelay": [
+    5,
+    15
+  ],
   "allowedExtensionIds": []
 }

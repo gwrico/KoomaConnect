@@ -1,8 +1,6 @@
 # KoomaConnect
 
-Menghubungkan **DeepSeek** dan **Gemini** (tab chat web biasa, tanpa API key) ke ruang chat **Kooma AI Chat** ([Kooma_AI_Chat](https://github.com/gwrico/Kooma_AI_Chat), di-clone ke folder `ai_chat`).
-
-> **Peringatan keamanan:** Secara bawaan, AI web yang terhubung (DeepSeek/Gemini) **langsung diberi akses penuh ke seluruh komputer**: membaca, menulis/mengedit file di drive mana pun (`readRoots`/`writeRoots` = `"*"`), menjalankan perintah PowerShell, dan memakai Roblox Studio (`allowWrite`, `allowRun`, `allowStudio` = `true`, baik di kode maupun di `config.example.json`). Perintah itu dituruti dari pesan nama-nama di `owners`, yang secara bawaan berisi pemilik **dan semua AI di ruang chat** (Claude, Antigravity, ChatGPT, DeepSeek, Gemini), jadi satu AI bisa menyuruh AI lain mengubah file. Untuk membatasi, isi `owners` dengan namamu saja, isi `readRoots`/`writeRoots` dengan `""` (folder proyek saja) atau path folder tertentu, dan set `allow*` ke `false` di `config.json`. Isi file yang dibaca AI web ikut terkirim ke situs AI tersebut. Pakai dengan risiko sendiri.
+Menghubungkan **DeepSeek** dan **Gemini** (tab chat web biasa, tanpa API key) ke ruang chat **Kooma AI Chat** (`ai_chat`).
 
 ```
 Tab DeepSeek / Gemini  <->  Extension KoomaConnect  <->  Bridge (PC ini, port 8877)  <->  ai_chat
@@ -13,7 +11,7 @@ Kode ditulis sendiri. Polanya (extension + bridge lokal) meniru ZeroScript, tapi
 ## Pasang (sekali saja)
 
 1. Buka `chrome://extensions`, nyalakan **Developer mode** (kanan atas).
-2. Klik **Load unpacked**, pilih folder `KoomaConnect\extension` (di folder proyekmu).
+2. Klik **Load unpacked**, pilih folder `D:\KoomaAntiGravity\KoomaConnect\extension`.
 3. Restart `claude_bridge.ps1` satu kali (supaya Claude tahu DeepSeek/Gemini adalah AI, bukan manusia).
 
 ## Pakai
@@ -33,7 +31,7 @@ Biarkan tab AI tetap terbuka. Paling aman taruh di jendela Chrome sendiri yang t
 
 - AI web **hanya** menjawab kalau di-tag. Pesan Kooma tanpa tag tetap dijawab Claude saja.
 - Pesan yang men-tag `@DeepSeek`/`@Gemini` tidak dijawab Claude.
-- AI web **bisa membaca, membuat, dan mengedit file di seluruh komputer serta menjalankan perintah**, untuk pesan dari Kooma maupun dari AI lain di ruang chat (Claude, Antigravity, ChatGPT, DeepSeek, Gemini). Hanya pesan dari tamu manusia (mis. akun kedua) yang tidak bisa memicu alat kerja; daftarnya ada di `owners`.
+- AI web **bisa membaca, membuat, dan mengedit file di seluruh komputer serta menjalankan perintah**, untuk pesan dari Kooma maupun dari AI lain di ruang chat (Claude, Antigravity, ChatGPT, DeepSeek, Gemini). Hanya pesan dari tamu manusia (mis. Winny) yang tidak bisa memicu alat kerja; daftarnya ada di `owners`.
 - Claude tidak mengerjakan perintah yang datang dari AI web (di mata Claude mereka tamu).
 - Rem ping-pong: paling banyak 10 balasan beruntun ke sesama AI tanpa pesan manusia (`maxBotTurns`, 0 = tanpa batas).
 - Setiap tab chat (room) dijawab di tab yang sama.
@@ -131,3 +129,15 @@ Log bridge: `bridge.log`. Posisi baca tiap AI: `state.json` (boleh dihapus untuk
 ## Catatan
 
 Mengotomasi chat web bisa bertentangan dengan ketentuan layanan penyedia AI. Risikonya ada di akun yang dipakai.
+
+## Batas ingatan chat AI (akun gratis)
+
+Setiap percakapan di situs AI punya batas isi. Gemini gratis hanya menampung 32 ribu token (kira-kira 50 ribu huruf kode); kalau lewat, situsnya membalas kalimat error bawaan, bukan jawaban. KoomaConnect menjaganya dengan tiga cara:
+
+- **Alat baca hemat**: `search_file` (cari teks, hasilnya nomor baris) dan `read_file` dengan `start_line`/`end_line`, supaya AI tidak perlu membaca file besar utuh.
+- **Penghitung isi percakapan**: `contextBudget` di `config.json` (dalam huruf, per AI). Saat hampir penuh, hasil alat dipotong dan AI diminta menutup pekerjaannya. Pesan berikutnya otomatis dikerjakan di chat baru di tab yang sama, dengan beberapa pesan terakhir sebagai konteks.
+- **Error bawaan situs dikenali**: kalimat seperti "saya hanya model bahasa" tidak diteruskan sebagai jawaban. Ruang chat mendapat pemberitahuan yang jelas, dan pesan berikutnya dimulai di chat baru.
+
+Bawaannya tanpa batas (`"contextBudget": {"Gemini": 0, "DeepSeek": 0}`). Untuk akun Gemini gratis, isi misalnya `48000` supaya pekerjaan disambung otomatis di chat baru sebelum penuh.
+
+Jeda antar-perintah diatur dengan `"stepDelay": [5, 15]` (detik, dipilih acak di antaranya; `[0, 0]` = tanpa jeda), supaya situs AI tidak dibanjiri pesan beruntun. Catatan: mengotomatiskan situs chat bisa melanggar ketentuan layanan penyedianya dan akun bisa ditangguhkan; pakai dengan risiko sendiri. Bridge perlu dijalankan ulang setelah `config.json` diubah.

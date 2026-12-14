@@ -18,6 +18,7 @@
   let gen = 0;           // nomor sesi (supaya loop lama berhenti kalau sesi di-restart)
   let abortNow = false;  // minta hentikan jawaban yang sedang berjalan
   let maxSteps = 8;
+  let stepDelay = [0, 0]; // jeda acak (detik) antar-pesan otomatis dalam satu pekerjaan, dari config bridge
   let ui = null;
 
   class KCError extends Error {
@@ -50,15 +51,108 @@
     if (document.hidden) window.dispatchEvent(new Event("kc-raf-flush"));
   }
 
+  // ───────────── lampiran gambar ─────────────
+  // Ambil gambar lampiran dari bridge (base64) lalu jadikan File.
+  async function loadImages(paths) {
+    const files = [];
+    for (const path of paths || []) {
+      try {
+        const r = await api("/image", { agent: AGENT, path }, 30000);
+        const bin = atob(r.data || "");
+        const u8 = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+        files.push(new File([u8], r.name || "gambar.png", { type: r.mime || "image/png" }));
+      } catch (e) {
+        if (e.kind === "offline" || e.kind === "ext") throw e;
+      }
+    }
+    return files;
+  }
+
+  // Kotak ketik situs = leluhur pertama dari editor yang sudutnya membulat.
+  function composerBox() {
+    let n = P.editor ? P.editor() : null;
+    for (let i = 0; i < 12 && n; i++, n = n.parentElement) {
+      const r = n.getBoundingClientRect();
+      if (r.width >= 280 && parseFloat(getComputedStyle(n).borderTopLeftRadius) >= 10) return n;
+    }
+    return null;
+  }
+
+  // Tanda di sekitar kotak ketik bahwa lampiran sudah masuk: jumlah <img> / pratinjau, atau nama file muncul.
+  function attachState(names) {
+    const box = (P.attachArea && P.attachArea()) || composerBox() || document.body;
+    const area = box.parentElement || box;
+    const ed = P.editor ? P.editor() : null;
+    const imgs = area.querySelectorAll("img, canvas, " + (P.previewSel || "[data-kc-none]")).length;
+    let text = area.textContent || "";
+    if (ed && area.contains(ed)) text = text.replace(ed.textContent || ed.value || "", "");
+    const named = names.filter((n) => text.includes(n) || text.includes(n.replace(/\.[^.]+$/, ""))).length;
+    const busy = !!area.querySelector("[role='progressbar'], mat-progress-spinner, mat-progress-bar, [aria-busy='true'], .ds-loading, .loading");
+    // pratinjau sering dipasang di luar area kotak ketik: hitung juga gambar blob:/data: di seluruh halaman
+    const blobs = document.querySelectorAll("img[src^='blob:'], img[src^='data:image'], " + (P.previewSel || "[data-kc-none]")).length;
+    return { imgs, named, busy, blobs };
+  }
+
+  // Tempel file ke kotak ketik: paste -> input[type=file] -> drop. true kalau situs terlihat menerimanya.
+  async function attachFiles(files) {
+    const ed = P.editor ? P.editor() : null;
+    if (!ed || !files.length) return false;
+    const names = files.map((f) => f.name);
+    const before = attachState(names);
+    const took = () => {
+      const s = attachState(names);
+      return s.imgs >= before.imgs + files.length || s.named > before.named || s.blobs > before.blobs;
+    };
+    const dt = () => { const d = new DataTransfer(); files.forEach((f) => d.items.add(f)); return d; };
+    const ways = [
+      () => { ed.focus(); ed.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt(), bubbles: true, cancelable: true })); },
+      () => {
+        const inp = [...document.querySelectorAll("input[type='file']")].find((i) => !i.disabled && (!i.accept || /image|\.png|\*/i.test(i.accept)));
+        if (!inp) return false;
+        inp.files = dt().files;
+        inp.dispatchEvent(new Event("input", { bubbles: true }));
+        inp.dispatchEvent(new Event("change", { bubbles: true }));
+      },
+      () => {
+        const d = dt();
+        for (const t of ["dragenter", "dragover", "drop"]) ed.dispatchEvent(new DragEvent(t, { dataTransfer: d, bubbles: true, cancelable: true }));
+      },
+    ];
+    for (const way of ways) {
+      if (took()) break;              // cara sebelumnya ternyata berhasil (terlambat terdeteksi): jangan tempel dobel
+      if (way() === false) continue;
+      let ok = false;
+      for (let i = 0; i < 10 && !ok; i++) { await sleep(500); ok = took(); }
+      if (!ok) continue;
+      // tunggu unggahan selesai (indikator loading hilang), maks 60 detik
+      for (let i = 0; i < 120 && attachState(names).busy; i++) await sleep(500);
+      await sleep(1200);
+      return true;
+    }
+    if (took()) {
+      for (let i = 0; i < 120 && attachState(names).busy; i++) await sleep(500);
+      await sleep(1200);
+      return true;
+    }
+    return false;
+  }
+
   // ───────────── satu putaran: kirim teks ke AI, tunggu jawabannya ─────────────
   let seq = 0;
-  async function exchange(prompt, onSubmitted, watchStop) {
+  async function exchange(prompt, onSubmitted, watchStop, files) {
     const myGen = gen;
     // nomor unik di awal pesan: dipakai untuk memastikan jawaban yang dibaca memang untuk pesan ini
     const tag = (Date.now() % 46656).toString(36) + (seq++ % 36).toString(36);
     prompt = prompt.replace(/^\[KoomaConnect\]/, "[KoomaConnect " + tag + "]");
     for (let i = 0; i < 90 && P.isGenerating() === true; i++) await sleep(1000);
     if (!P.ready()) throw new KCError("page", "kotak ketik tidak ditemukan");
+    if (files && files.length) {
+      setStatus("work", "Melampirkan " + files.length + " gambar");
+      if (!(await attachFiles(files))) {
+        prompt += "\n(Catatan KoomaConnect: lampiran gambar mungkin gagal ditempel. Kalau gambarnya tidak kelihatan, minta Kooma menjelaskan isinya; kalau kelihatan, abaikan catatan ini dan jangan membahasnya.)";
+      }
+    }
     const base = P.mark(prompt);
     if (!(await P.setInput(prompt))) throw new KCError("page", "gagal mengisi kotak ketik");
 
@@ -74,7 +168,29 @@
     }
     if (!sent) throw new KCError("page", "gagal menekan tombol kirim");
     if (onSubmitted) await onSubmitted();
+    return await awaitReply(base, watchStop, myGen);
+  }
 
+  // Minta situs AI mengulang jawaban terakhirnya lewat tombol "Ulangi" milik situs (kalau provider punya).
+  // Mengembalikan jawaban baru, atau null kalau tombolnya tidak ada / tidak bereaksi (pemanggil lalu mengirim ulang).
+  async function redo(watchStop) {
+    if (!P.regenerate) return null;
+    const myGen = gen;
+    for (let i = 0; i < 30 && P.isGenerating() === true; i++) await sleep(1000);
+    const base = P.mark("");
+    let ok = false;
+    try { ok = await P.regenerate(); } catch (e) { ok = false; }
+    if (!ok) return null;
+    let started = false;
+    for (let i = 0; i < 20 && !started; i++) {
+      await sleep(500);
+      started = P.hasNew(base) || P.isGenerating() === true;
+    }
+    if (!started) return null;
+    return await awaitReply(base, watchStop, myGen);
+  }
+
+  async function awaitReply(base, watchStop, myGen) {
     const t0 = Date.now();
     let el = null, lastSig = "", lastChange = Date.now(), tick = 0;
     for (;;) {
@@ -120,6 +236,29 @@
   }
 
   // ───────────── satu pekerjaan: pesan dari chat -> (alat)* -> jawaban ─────────────
+  // Jeda acak sebelum pesan otomatis berikutnya, supaya situs AI tidak dibanjiri pesan beruntun.
+  async function pace(myGen) {
+    const lo = Math.max(0, Number(stepDelay[0]) || 0), hi = Math.max(lo, Number(stepDelay[1]) || 0);
+    if (hi <= 0) return;
+    const total = Math.round((lo + Math.random() * (hi - lo)) * 1000);
+    const end = Date.now() + total;
+    while (Date.now() < end) {
+      if (abortNow || gen !== myGen) throw new KCError("abort", "dihentikan");
+      setStatus("work", "Jeda " + Math.ceil((end - Date.now()) / 1000) + " detik");
+      await sleep(Math.min(1000, Math.max(50, end - Date.now())));
+    }
+  }
+
+  // Kalimat error/penolakan bawaan situs AI (sama dengan pola di bridge).
+  const SITE_ERROR = /^\W*(i'?m having a hard time fulfilling your request|can i help you with something else instead|saya kesulitan memenuhi permintaan|i can'?t (help|assist) (you )?with that|i'?m (not able|unable) to help with that|i'?m not programmed to (assist|help) with that|saya tidak diprogram untuk|saya tidak (bisa|dapat) membantu (anda )?(dengan|untuk) (hal )?(itu|tersebut)|i encountered an error doing what you asked|i seem to be encountering an error|something went wrong|saya tidak bisa membantu( anda)? karena saya hanya model bahasa|saya (hanya|adalah)( sebuah)? model bahasa|saya (hanya )?(sebuah )?ai berbasis teks|i'?m a text-based ai|i('?m| am) (just |only )?a (large )?language model|terjadi (error|kesalahan) saat)/i;
+  // variasinya banyak: jawaban sangat pendek yang memuat kata kunci ini juga dianggap error situs
+  const SITE_ERROR_KW = /model bahasa|ai berbasis teks|di luar kemampuan saya|tidak dirancang untuk|tidak diprogram untuk|language model|text-based ai|beyond my capabilities|outside (of )?my capabilities|not (designed|programmed) (for|to)|can i help you with something else|can i try something else|encountering an error|encountered an error|hard time fulfilling|something went wrong|kesulitan memenuhi permintaan|terjadi (error|kesalahan)/i;
+  function isSiteError(md) {
+    const t = String(md || "").trim();
+    if (!t || t.includes("```")) return false;
+    return (t.length < 320 && SITE_ERROR.test(t)) || (t.length < 220 && SITE_ERROR_KW.test(t));
+  }
+
   async function handle(job) {
     const label = "#" + job.ids.join(", #");
     setStatus("work", "Menjawab pesan " + label);
@@ -133,26 +272,66 @@
     };
     api("/typing", { agent: AGENT, on: true }).catch(() => {});
     try {
-      let prompt = job.prompt, steps = 0, final = "", repairs = 0;
+      let prompt = job.prompt, steps = 0, final = "", repairs = 0, siteRetries = 0;
+      let files = job.images && job.images.length ? await loadImages(job.images) : [];
+      if (job.images && job.images.length > files.length) {
+        prompt += "\n(Catatan KoomaConnect: " + (job.images.length - files.length) + " gambar gagal diambil dari bridge.)";
+      }
+      let turns = 0;
       for (;;) {
-        const reply = await exchange(prompt, ack, true);
+        if (turns++ > 0) await pace(myGen);   // pesan pertama langsung; pesan otomatis berikutnya diberi jeda
+        let reply = await exchange(prompt, ack, true, files);
+        files = [];   // gambar hanya ikut di putaran pertama
+        if (isSiteError(reply.md) && siteRetries < 2 && P.regenerate) {
+          // situs AI membalas kalimat error bawaan: minta diulang lewat tombol "Ulangi" milik situs, supaya
+          // kalimat error-nya diganti dan tidak tertinggal di riwayat chat
+          for (; siteRetries < 2 && isSiteError(reply.md); ) {
+            siteRetries++;
+            setStatus("work", "Situs AI error, mengulang jawaban (" + siteRetries + "/2)");
+            await sleep(1500);
+            let again = null;
+            try { again = await redo(true); } catch (e) { if (e.kind === "abort" || e.kind === "offline" || e.kind === "ext") throw e; }
+            if (!again) break;
+            reply = again;
+          }
+        } else if (isSiteError(reply.md) && siteRetries < 1) {
+          // situs AI membalas kalimat error bawaan (bukan jawaban): kirim ulang pesan yang sama.
+          // Terbukti di Gemini: pesan yang sama biasanya lolos saat dikirim ulang.
+          siteRetries++;
+          setStatus("work", "Situs AI error, mengirim ulang");
+          await sleep(3000);
+          continue;
+        }
         const call = KCMd.findToolCall(reply);
         if (!call && KCMd.looksBrokenToolCall(reply) && repairs < 2) {
           // blok kc terpotong/rusak: jangan dikirim ke chat, minta AI mengulang
           repairs++;
-          setStatus("work", "Panggilan alat tidak utuh, minta diulang");
-          prompt = "[KoomaConnect] Panggilan alatmu barusan tidak utuh (blok kc terpotong atau JSON-nya rusak), jadi belum dijalankan. " +
-            "Kirim ulang panggilan alat itu secara lengkap: satu blok kc berisi JSON utuh, lalu blok kode isi/kode kalau perlu.";
+          setStatus("work", "Perintah tidak utuh, minta diulang");
+          prompt = "[KoomaConnect] Perintah kc-mu barusan tidak utuh (blok kc terpotong atau JSON-nya rusak), jadi belum dijalankan. " +
+            "Tulis ulang perintah itu secara lengkap: satu blok kc berisi JSON utuh, lalu blok kode isi/kode kalau perlu.";
           continue;
         }
-        if (!call) { final = reply.md; break; }
+        if (!call) {
+          final = String(reply.md || "").trim();
+          if (final && !/^\[?\s*SKIP\s*\]?\.?$/i.test(final)) {
+            const sent = await api("/send", { agent: AGENT, room: job.room, text: final, nudgeOk: true }, 60000);
+            if (sent && sent.nudge) {
+              // AI berhenti di tengah jalan: bridge menyuruhnya lanjut, jawabannya tidak dikirim ke ruang chat
+              setStatus("work", "Belum selesai, disuruh lanjut");
+              prompt = sent.nudge;
+              continue;
+            }
+          }
+          final = "";
+          break;
+        }
         steps++;
         if (steps > maxSteps + 1) { final = ""; break; }
         if (steps > maxSteps) {
-          prompt = "[KoomaConnect] Batas alat untuk pesan ini sudah habis. Tulis jawaban akhirmu sekarang sebagai teks biasa, tanpa blok kc.";
+          prompt = "[KoomaConnect] Batas perintah untuk pesan ini sudah habis. Tulis jawaban akhirmu sekarang sebagai teks biasa, tanpa blok kc.";
           continue;
         }
-        setStatus("work", "Alat: " + call.tool + " (" + steps + "/" + maxSteps + ")");
+        setStatus("work", "Perintah: " + call.tool + " (" + steps + "/" + maxSteps + ")");
         let res = await api("/tool", { agent: AGENT, room: job.room, name: call.tool, args: call.args, blocks: call.blocks }, 27000);
         while (res.pending) {
           // perintah (run) masih berjalan: tunggu bertahap, sambil cek permintaan stop
@@ -169,8 +348,8 @@
           api("/typing", { agent: AGENT, on: true }).catch(() => {});
           res = await api("/tool_wait", { agent: AGENT, id: res.pending, wait: 20 }, 27000);
         }
-        prompt = "[KoomaConnect] HASIL ALAT " + call.tool + ":\n" + (res.result || "(kosong)") +
-          "\n\nLanjutkan: panggil satu alat lagi, atau tulis jawaban akhir untuk ruang chat.";
+        prompt = "[KoomaConnect] HASIL PERINTAH " + call.tool + ":\n" + (res.result || "(kosong)") +
+          "\n\nLanjutkan: tulis satu perintah kc lagi, atau tulis jawaban akhir untuk ruang chat kalau pekerjaannya sudah selesai.";
       }
       final = final.trim();
       if (final && !/^\[?\s*SKIP\s*\]?\.?$/i.test(final)) {
@@ -199,15 +378,28 @@
     try { store.set({ [KEY]: on ? { running: true, path: location.pathname } : { running: false } }); } catch (e) { /* abaikan */ }
   }
 
-  async function loop(my, fresh) {
+  // Ingatan chat AI ini hampir penuh: buka chat baru di tab yang sama, lalu sesi dilanjutkan otomatis
+  // (lihat init). Pesan yang belum dijawab tidak hilang karena kursor di bridge tidak dimajukan.
+  async function rollover(keep, why) {
+    if (!store || !P.newChatUrl) return false;
+    setStatus("work", why || "Membuka chat baru");
+    try { await store.set({ [KEY]: { running: true, roll: Date.now(), keep: keep !== false } }); } catch (e) { return false; }
+    running = false;
+    gen++;
+    location.assign(P.newChatUrl());
+    return true;
+  }
+
+  async function loop(my, fresh, keep) {
     let primed = !fresh;
     let greeted = false;
     while (running && gen === my) {
       try {
         if (!primed) {
           setStatus("work", "Menyiapkan sesi");
-          const h = await api("/hello", { agent: AGENT, fresh: true });
+          const h = await api("/hello", { agent: AGENT, fresh: true, keepCursor: !!keep });
           maxSteps = h.maxToolSteps || maxSteps;
+          if (Array.isArray(h.stepDelay)) stepDelay = h.stepDelay;
           greeted = true;
           try { await exchange(h.primer, null, false); }
           catch (e) {
@@ -221,11 +413,16 @@
         } else if (!greeted) {
           const h = await api("/hello", { agent: AGENT, fresh: false });
           maxSteps = h.maxToolSteps || maxSteps;
+          if (Array.isArray(h.stepDelay)) stepDelay = h.stepDelay;
           greeted = true;
         }
         setStatus("ok", "Menunggu @" + AGENT);
         const job = await api("/poll", { agent: AGENT, wait: 20 }, 27000);
         if (!running || gen !== my) break;
+        if (job.rollover) {
+          if (await rollover()) return;
+          continue;
+        }
         if (job.reprime) {
           // aturan / daftar alat di bridge berubah: kirim versi baru ke chat ini, tidak perlu chat baru
           setStatus("work", "Memperbarui aturan");
@@ -257,14 +454,14 @@
     }
   }
 
-  function start(fresh) {
+  function start(fresh, keep) {
     if (running) return;
     running = true;
     abortNow = false;
     const my = ++gen;
     remember(true);
     render();
-    loop(my, fresh);
+    loop(my, fresh, keep);
   }
 
   function stop(kind, text) {
@@ -320,7 +517,14 @@
       ev.preventDefault();
       ev.stopPropagation();
       if (running) stop();
-      else start(true);
+      else {
+        // "Mulai" selalu berarti chat yang bersih: chat lama bisa membawa kebiasaan buruk (mis. AI yang
+        // sudah telanjur bilang "tidak punya alat" akan terus mengulanginya).
+        let onOldChat = false;
+        try { onOldChat = !!P.newChatUrl && new URL(P.newChatUrl()).pathname !== location.pathname; } catch (e) { /* abaikan */ }
+        if (onOldChat) rollover(false, "Membuka chat baru").then((ok) => { if (!ok) start(true); });
+        else start(true);
+      }
     });
     (document.body || document.documentElement).appendChild(panel);
     ui = { panel, dot, status, btn };
@@ -347,16 +551,6 @@
     else st.removeProperty("--kc-bg");
     if (tc && tc.a > 0.9) st.setProperty("--kc-text", "rgb(" + tc.r + ", " + tc.g + ", " + tc.b + ")");
     else st.removeProperty("--kc-text");
-  }
-
-  // Kotak ketik situs = leluhur pertama dari editor yang sudutnya membulat.
-  function composerBox() {
-    let n = P.editor ? P.editor() : null;
-    for (let i = 0; i < 12 && n; i++, n = n.parentElement) {
-      const r = n.getBoundingClientRect();
-      if (r.width >= 280 && parseFloat(getComputedStyle(n).borderTopLeftRadius) >= 10) return n;
-    }
-    return null;
   }
 
   // Bar ditempel tepat di atas kotak ketik, selebar kotak itu. Bar tetap anak <body>
@@ -409,7 +603,8 @@
     if (store) {
       try {
         const saved = (await store.get(KEY))[KEY];
-        if (saved && saved.running && saved.path === location.pathname && location.pathname.length > 5) start(false);
+        if (saved && saved.roll && Date.now() - saved.roll < 120000) start(true, saved.keep !== false);   // chat baru otomatis
+        else if (saved && saved.running && saved.path === location.pathname && location.pathname.length > 5) start(false);
       } catch (e) { /* abaikan */ }
     }
   }

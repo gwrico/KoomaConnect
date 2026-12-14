@@ -123,8 +123,10 @@ var KCMd = (() => {
       if (!s.startsWith("{")) return null;
       try {
         const o = JSON.parse(s);
-        if (o && typeof o === "object" && typeof o.tool === "string" && o.tool.trim()) {
-          return { tool: o.tool.trim(), args: o.args && typeof o.args === "object" ? o.args : {} };
+        // format baru {"cmd":...}; format lama {"tool":...} tetap diterima
+        const name = o && typeof o === "object" ? (typeof o.cmd === "string" ? o.cmd : o.tool) : null;
+        if (typeof name === "string" && name.trim()) {
+          return { tool: name.trim(), args: o.args && typeof o.args === "object" ? o.args : {} };
         }
       } catch (e) { /* bukan JSON */ }
       return null;
@@ -141,15 +143,22 @@ var KCMd = (() => {
       }
     }
     const whole = tryParse(result.md);
-    if (whole) whole.blocks = [];
-    return whole;
+    if (whole) { whole.blocks = []; return whole; }
+    // AI kadang membungkus perintahnya dengan tag <kc>...</kc> (bukan blok kode): tetap dikenali.
+    // Blok kode yang ada di jawaban itu dipakai sebagai isi (write_file / edit_file).
+    const tagged = /<kc>\s*(\{[\s\S]*?\})\s*<\/kc>/i.exec(result.md || "");
+    if (tagged) {
+      const c = tryParse(tagged[1]);
+      if (c) { c.blocks = list.map((x) => x.code); return c; }
+    }
+    return null;
   }
 
   // Jawaban yang tampaknya berisi panggilan alat tetapi JSON-nya tidak utuh (terpotong/rusak).
   function looksBrokenToolCall(result) {
     if (findToolCall(result)) return false;
     if ((result.codeBlocks || []).some((b) => b.lang === "kc")) return true;
-    return /```\s*kc\b/.test(result.md || "") || /\{\s*"tool"\s*:\s*"/.test(result.md || "");
+    return /```\s*kc\b/.test(result.md || "") || /<\/?kc>/i.test(result.md || "") || /\{\s*"(cmd|tool)"\s*:\s*"/.test(result.md || "");
   }
 
   return { toMarkdown, findToolCall, looksBrokenToolCall };

@@ -70,6 +70,34 @@ var KCProvider = (() => {
     return !!stopButton();
   }
 
+  // Tombol "Ulangi" (ikon refresh) di bawah jawaban terakhir. Mengulang lewat tombol ini MENGGANTI jawaban yang
+  // error, jadi kalimat error-nya tidak tertinggal di riwayat chat (kalau tertinggal, Gemini cenderung menirunya).
+  function redoButton() {
+    const list = document.querySelectorAll(SEL.reply);
+    const last = list[list.length - 1];
+    if (!last) return null;
+    const scope = last.closest(".conversation-container") || last;
+    return [...scope.querySelectorAll("button")].find((b) => {
+      if (!visible(b) || b.disabled || b.getAttribute("aria-disabled") === "true") return false;
+      const ic = b.querySelector("mat-icon");
+      const icon = ic ? (ic.getAttribute("fonticon") || ic.getAttribute("data-mat-icon-name") || "") : "";
+      return ["refresh", "redo", "replay", "autorenew"].includes(icon) ||
+        /^(ulangi|coba lagi|redo|regenerate|try again)/i.test(b.getAttribute("aria-label") || "");
+    }) || null;
+  }
+
+  async function regenerate() {
+    const b = redoButton();
+    if (!b) return false;
+    b.click();
+    await new Promise((r) => setTimeout(r, 300));
+    // sebagian versi Gemini membuka menu kecil ("Coba lagi", "Lebih pendek", ...)
+    for (const mi of document.querySelectorAll('.cdk-overlay-container [role="menuitem"]')) {
+      if (visible(mi) && /coba lagi|ulangi|try again|redo/i.test(mi.textContent || "")) { mi.click(); break; }
+    }
+    return true;
+  }
+
   async function setInput(text) {
     const ed = editor();
     if (!ed) return false;
@@ -124,5 +152,11 @@ var KCProvider = (() => {
     },
   };
 
-  return { id: "gemini", agent: "Gemini", ready: () => !!editor(), editor, mark, hasNew, replyAfter, isGenerating, setInput, submit, inputEmpty, stop, md };
+  // pratinjau lampiran gambar di atas kotak ketik (dipakai core/agent.js untuk menunggu unggahan)
+  const previewSel = "uploader-file-preview, .file-preview, [data-test-id*='file-preview'], .image-preview";
+
+  // alamat chat baru; akun Google ke-N (/u/N) dipertahankan
+  const newChatUrl = () => location.origin + ((location.pathname.match(/^\/u\/\d+/) || [""])[0]) + "/app";
+
+  return { id: "gemini", agent: "Gemini", ready: () => !!editor(), newChatUrl, regenerate, editor, previewSel, mark, hasNew, replyAfter, isGenerating, setInput, submit, inputEmpty, stop, md };
 })();

@@ -132,5 +132,7 @@ var KCProvider = (() => {
     },
   };
 
-  return { id: "deepseek", agent: "DeepSeek", ready: () => !!editor(), editor, mark, hasNew, replyAfter, isGenerating, setInput, submit, inputEmpty, stop, md };
+  const newChatUrl = () => location.origin + "/";
+
+  return { id: "deepseek", agent: "DeepSeek", ready: () => !!editor(), newChatUrl, editor, mark, hasNew, replyAfter, isGenerating, setInput, submit, inputEmpty, stop, md };
 })();

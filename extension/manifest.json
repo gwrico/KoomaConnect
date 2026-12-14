@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "KoomaConnect",
-  "version": "1.1.0",
+  "version": "2.1.0",
   "description": "Menghubungkan DeepSeek dan Gemini (tab chat biasa) ke ruang chat Kooma AI Chat lewat bridge lokal.",
   "permissions": [
     "storage"

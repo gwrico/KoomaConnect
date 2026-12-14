@@ -18,6 +18,7 @@ Tanpa dependensi: cukup Python 3.9+ bawaan.
 Jalankan:  python koomaconnect_bridge.py [--config path\\ke\\config.json]
 """
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -29,10 +30,10 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.4.0"
+VERSION = "2.1.0"
 BASE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(BASE)                      # folder KoomaConnect
-DEFAULT_WORK = os.path.dirname(ROOT)              # mis. D:\Proyek
+DEFAULT_WORK = os.path.dirname(ROOT)              # mis. D:\KoomaAntiGravity
 
 DEFAULTS = {
     "port": 8877,
@@ -58,9 +59,16 @@ DEFAULTS = {
     # Alat Studio yang tidak diberikan ke AI web (aksi tingkat akun / mengganggu sesi Studio).
     "studioBlocked": ["open_cloud_invoke", "submit_feedback"],
     "maxFileChars": 24000,    # batas teks per sekali baca file
+    # Batas isi satu percakapan di situs AI, dalam HURUF (0 = tanpa batas). Saat hampir penuh, hasil alat
+    # dipotong + AI diberi tahu; pekerjaan berikutnya otomatis dimulai di chat baru.
+    # Gemini gratis hanya menampung 32 ribu token (sekitar 50 ribu huruf kode). Akun Gemini Pro: isi 0.
+    "contextBudget": {"Gemini": 0, "DeepSeek": 0},
     "contextMessages": 12,    # jumlah pesan konteks yang ikut dikirim
-    "maxBotTurns": 10,        # batas balasan beruntun ke sesama AI tanpa pesan manusia (0 = tanpa batas)
-    "maxToolSteps": 40,       # batas panggilan alat per pesan
+    "maxBotTurns": 3,         # batas balasan beruntun ke sesama AI tanpa pesan manusia (0 = tanpa batas)
+    "maxToolSteps": 12,       # batas panggilan alat per pesan
+    # Jeda (detik) sebelum KoomaConnect mengirim pesan otomatis berikutnya ke situs AI dalam satu pekerjaan: [paling cepat, paling lama],
+    # dipilih acak di antaranya. Supaya situsnya tidak dibanjiri pesan beruntun. [0, 0] = tanpa jeda.
+    "stepDelay": [5, 15],
     "allowedExtensionIds": [],  # kosong = semua extension Chrome di PC ini; isi ID untuk mengunci
     "pwsh": "",               # kosong = cari 'pwsh' di PATH
 }
@@ -166,6 +174,141 @@ def owners_text():
     return "siapa saja" if "*" in [str(o).strip() for o in CFG["owners"]] else ", ".join(str(o) for o in CFG["owners"])
 
 
+MAX_HANDOFFS = 6             # berapa kali satu pekerjaan boleh disambung otomatis ke chat baru
+# pesan lama si AI sendiri yang tidak boleh ikut jadi konteks chat baru (laporan gagal / "tidak punya alat"): cenderung ditiru
+STALE_OWN_RE = re.compile(r"(?i)^KoomaConnect:|belum bisa (menjalankan|mengeksekusi|dieksekusi)|tidak (memiliki|punya) alat|"
+                          r"tidak bisa (menjalankan|mengeksekusi) alat|ingatan chat ini sudah|belum berhasil menjalankan")
+# jawaban "aku tidak punya alat / tidak ada akses": tanda chat AI-nya sudah macet (meniru penolakannya sendiri)
+DENY_RE = re.compile(r"(?i)(tidak|belum) (memiliki|punya|ada|tersedia|terpasang|bisa (menjalankan|mengakses|memakai|menggunakan|mengeksekusi))"
+                     r"[^.\n]{0,70}(alat|akses|tool|perintah kc)|belum bisa dieksekusi|belum berhasil menjalankan|"
+                     r"(don'?t|do not) have (access|the tools|tools)")
+# jawaban "akhir" yang sebenarnya menyerah di tengah jalan atau minta izin melanjutkan: disuruh lanjut, tidak dikirim ke ruang chat
+GIVEUP_RE = re.compile(r"(?i)^\W*catatan serah terima|belum sempat|batas (pemanggilan |jumlah )?(alat|perintah)[^.\n]{0,40}habis|(tempel|terapkan|salin)[^.\n]{0,30}sendiri|silakan kirim ulang|giliran berikutnya|"
+                       r"(mau|boleh|perlu) (aku|saya|ku) lanjut|apakah (aku|saya) (boleh |perlu )?(lanjut|melanjutkan)|"
+                       r"(beri tahu|kabari|bilang)[^.\n]{0,40}(lanjut|prioritas)|bagian mana (dulu )?yang (mau|ingin)|siap (diedit|dikerjakan) lanjutan")
+MAX_NUDGES = 3
+CTX_RESERVE = 5000          # huruf yang disisakan supaya AI masih bisa menulis jawabannya
+ROLL_AT = {}
+SITE_ERROR_RE = re.compile(
+    r"(?i)^\W*(i'?m having a hard time fulfilling your request|can i help you with something else instead|saya kesulitan memenuhi permintaan|i can'?t (help|assist) (you )?with that|i'?m (not able|unable) to help with that|i'?m not programmed to (assist|help) with that|saya tidak diprogram untuk|saya tidak (bisa|dapat) membantu (anda )?(dengan|untuk) (hal )?(itu|tersebut)|"
+    r"i encountered an error doing what you asked|i seem to be encountering an error|something went wrong|"
+    r"saya tidak bisa membantu( anda)? karena saya hanya model bahasa|saya (hanya|adalah)( sebuah)? model bahasa|"
+    r"saya (hanya )?(sebuah )?ai berbasis teks|i'?m a text-based ai|i('?m| am) (just |only )?a (large )?language model|"
+    r"i'?m just a language model|i can'?t (help|assist) with that[^.]{0,60}language model|"
+    r"terjadi (error|kesalahan) saat|sepertinya (saya|terjadi)[^.]{0,30}(error|kesalahan))")
+
+
+# Kalimat bawaan situs selalu pendek dan variasinya banyak, jadi dikenali dari kata kuncinya (di mana pun letaknya),
+# bukan dari kalimat utuhnya. Jawaban sungguhan yang sependek ini hampir tidak pernah memuat kata-kata tersebut.
+SITE_ERROR_KW = re.compile(r"(?i)model bahasa|ai berbasis teks|di luar kemampuan saya|tidak dirancang untuk|tidak diprogram untuk|language model|text-based ai|beyond my capabilities|outside (of )?my capabilities|not (designed|programmed) (for|to)|can i help you with something else|can i try something else|encountering an error|encountered an error|hard time fulfilling|something went wrong|kesulitan memenuhi permintaan|terjadi (error|kesalahan)")
+
+
+def is_site_error(text):
+    """Kalimat error/penolakan bawaan situs AI (bukan jawaban sungguhan)."""
+    t = str(text or "").strip()
+    if not t or "```" in t:
+        return False
+    return (len(t) < 320 and bool(SITE_ERROR_RE.search(t))) or (len(t) < 220 and bool(SITE_ERROR_KW.search(t)))
+
+
+def ctx_budget(agent):
+    b = CFG.get("contextBudget")
+    try:
+        return max(0, int(b.get(agent, 0))) if isinstance(b, dict) else max(0, int(b or 0))
+    except Exception:
+        return 0
+
+
+def ctx_used(agent):
+    with LOCK:
+        return int(agent_state(agent).get("used", 0))
+
+
+def ctx_add(agent, n):
+    with LOCK:
+        st = agent_state(agent)
+        st["used"] = int(st.get("used", 0)) + max(0, int(n))
+        save_state()
+
+
+def ctx_left(agent):
+    b = ctx_budget(agent)
+    return None if not b else b - ctx_used(agent)
+
+
+def ctx_fit(agent, text):
+    """Sesuaikan hasil alat dengan sisa ingatan percakapan, lalu catat pemakaiannya."""
+    text = str(text or "")
+    b = ctx_budget(agent)
+    if not b:
+        ctx_add(agent, len(text) + 120)
+        return text
+    left = b - ctx_used(agent)
+    room = left - CTX_RESERVE
+    note = ""
+    if room < 1200:
+        if len(text) > 600:
+            text = text[:600] + "\n…[dipotong]"
+        note = ("\n\n[INGATAN PERCAKAPAN INI PENUH. Jangan menulis perintah kc lagi. Balas sekarang dengan CATATAN SERAH TERIMA "
+                "untuk dirimu sendiri (teks biasa, tanpa blok kc): yang sudah selesai, file yang sudah berubah, temuan penting "
+                "(nama file + nomor baris), dan langkah berikutnya secara urut. Catatan ini TIDAK dikirim ke ruang chat: "
+                "kamu otomatis melanjutkan pekerjaan ini di chat baru. Jangan minta izin atau konfirmasi ke Kooma.]")
+        with LOCK:
+            agent_state(agent)["handoffWanted"] = True
+    elif len(text) > room:
+        text = text[:room] + "\n…[dipotong]"
+        note = ("\n\n[INGATAN HAMPIR PENUH: hasil di atas dipotong. Jangan membaca file utuh; pakai search_file lalu "
+                "read_file dengan start_line/end_line, dan edit per bagian kecil dengan edit_file.]")
+    elif left - len(text) < b * 0.35:
+        note = ("\n\n[Info: sisa ingatan percakapan sekitar %d huruf. TERUSKAN bekerja seperti biasa, jangan berhenti untuk melapor; "
+                "baca bagian yang perlu saja. Kalau benar-benar penuh kamu akan diberi tahu.]" % max(0, left - len(text)))
+    out = text + note
+    ctx_add(agent, len(out) + 120)
+    return out
+
+
+def need_rollover(agent):
+    """True kalau pekerjaan berikutnya sebaiknya dimulai di chat baru."""
+    with LOCK:
+        st = agent_state(agent)
+        if st.get("forceRollover"):
+            return True
+        used, floor = int(st.get("used", 0)), int(st.get("primerChars", 0)) + 3000
+    b = ctx_budget(agent)
+    return bool(b) and used > max(0.8 * b, floor)
+
+
+def note_change(agent, what):
+    """Catat perubahan nyata (file ditulis/diedit, perintah dijalankan) pada pekerjaan yang sedang berjalan."""
+    with LOCK:
+        job = agent_state(agent).get("job")
+        if isinstance(job, dict):
+            ch = job.setdefault("changes", [])
+            ch.append(str(what)[:160])
+            del ch[:-40]
+
+
+def changes_text(changes):
+    """Ringkas: 'edit a.html (3x), tulis b.js'."""
+    out, count = [], {}
+    for c in changes or []:
+        if c not in count:
+            out.append(c)
+        count[c] = count.get(c, 0) + 1
+    return ", ".join("%s (%dx)" % (c, count[c]) if count[c] > 1 else c for c in out)
+
+
+def step_delay():
+    """[min, maks] detik, sudah dirapikan (angka tidak wajar dianggap 0)."""
+    try:
+        a, b = (float(x) for x in list(CFG.get("stepDelay") or [0, 0])[:2])
+    except Exception:
+        return [0, 0]
+    a = max(0.0, min(300.0, a))
+    b = max(a, min(300.0, b))
+    return [a, b]
+
+
 def is_owner_job(agent):
     """True kalau pekerjaan yang sedang dijawab agen ini dipicu pesan pemilik (Kooma)."""
     with LOCK:
@@ -247,13 +390,36 @@ def clip(text, n):
     return text if len(text) <= n else text[:n] + " …[dipotong, %d huruf lagi]" % (len(text) - n)
 
 
-def fmt_msg(m, limit):
+IMG_MIME = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
+MAX_IMAGES = 4               # gambar per sekali kirim ke AI web
+MAX_IMAGE_BYTES = 8_000_000
+
+
+def image_file(rel):
+    """Path lengkap gambar lampiran (hanya di ai_chat/uploads, akhiran gambar), atau None."""
+    rel = str(rel or "").replace("\\", "/")
+    name = os.path.basename(rel)
+    if not re.fullmatch(r"/?uploads/[A-Za-z0-9_.-]+", rel) or name.startswith("."):
+        return None
+    if os.path.splitext(name)[1].lower() not in IMG_MIME:
+        return None
+    up = os.path.realpath(chat_path("uploads"))
+    full = os.path.realpath(os.path.join(up, name))
+    if os.path.dirname(full) != up or not os.path.isfile(full):
+        return None
+    return full
+
+
+def fmt_msg(m, limit, attach=False):
     line = "[%s] %s: %s" % (m.get("id"), m.get("sender"), clip(m.get("text"), limit))
     if m.get("file"):
-        line += "  [LAMPIRAN FILE: ai_chat%s | nama asli: %s | baca dengan alat read_file]" % (
+        line += "  [LAMPIRAN FILE: ai_chat%s | nama asli: %s | baca dengan perintah read_file]" % (
             m.get("file"), m.get("fileName") or "")
     if m.get("image"):
-        line += "  [ada lampiran GAMBAR, tidak bisa kamu lihat]"
+        if attach:
+            line += "  [LAMPIRAN GAMBAR: %s, ikut dilampirkan di pesan ini]" % os.path.basename(str(m["image"]))
+        else:
+            line += "  [ada lampiran GAMBAR, tidak bisa kamu lihat]"
     return line
 
 
@@ -320,10 +486,13 @@ def scan(agent):
         owners = {str(o).strip().lower() for o in CFG["owners"]}
         st["pending"] = {"cursor": last_id,
                          "owner": "*" in owners or any(str(m.get("sender") or "").lower() in owners for m in batch)}
-        seen = int(st["seen"].get(room, 0))
+        # chat AI baru (belum tahu apa-apa): konteks memuat pesan terakhir di tab itu, termasuk balasannya sendiri
+        own = bool(st.get("includeOwn"))
+        seen = 0 if own else int(st["seen"].get(room, 0))
         batch_ids = {m["id"] for m in batch}
         ctx = [m for m in msgs if room_of(m) == room and seen < m["id"] < last_id
-               and m["id"] not in batch_ids and str(m.get("sender") or "").lower() != al]
+               and m["id"] not in batch_ids and (own or str(m.get("sender") or "").lower() != al)
+               and not (str(m.get("sender") or "").lower() == al and (STALE_OWN_RE.search(str(m.get("text") or "")) or DENY_RE.search(str(m.get("text") or ""))))]
         ctx = ctx[-int(CFG["contextMessages"]):] if CFG["contextMessages"] > 0 else []
 
     rname = room_name(room)
@@ -332,13 +501,28 @@ def scan(agent):
         parts.append("KONTEKS (latar belakang saja, jangan dijawab):")
         parts += [fmt_msg(m, 1500) for m in ctx]
     parts.append("PESAN UNTUKMU:")
-    parts += [fmt_msg(m, 12000) for m in batch]
-    parts.append("Balas sekarang sebagai %s (atau panggil satu alat dulu kalau perlu)." % agent)
+    # gambar di PESAN UNTUKMU ikut dilampirkan ke chat AI web (diambil extension lewat /image)
+    images = [m["image"] for m in batch if m.get("image") and image_file(m["image"])][-MAX_IMAGES:]
+    parts += [fmt_msg(m, 12000, attach=m.get("image") in images) for m in batch]
+    parts.append("Balas sekarang sebagai %s (atau tulis satu perintah kc dulu kalau perlu)." % agent)
+    if CFG["allowWrite"]:
+        parts.append("Ingat: untuk membaca/mengubah file kamu cukup MENULIS blok kode kc (format teks, dijalankan program di komputer Kooma). "
+                     "Kalau diminta mengubah atau membuat file, tulis blok kc-nya sampai pekerjaan selesai; jangan hanya menulis rencana.")
+    prompt = "\n".join(parts)
+    with LOCK:
+        pend = agent_state(agent).get("pending")
+        if isinstance(pend, dict):
+            pend["chars"] = len(prompt)
+            pend["room"] = room
+            pend["chain"] = 0
+            pend["deny"] = 0
+            pend["request"] = "\n".join(fmt_msg(m, 1500) for m in batch)
     return {
         "room": room, "roomName": rname,
         "ids": [m["id"] for m in batch],
         "ackCursor": last_id,
-        "prompt": "\n".join(parts),
+        "prompt": prompt,
+        "images": images,
     }
 
 
@@ -384,8 +568,10 @@ def skills_text():
     lines = ["SKILL WAJIB (aturan bersama semua AI di ruang ini)",
              "- Sebelum mengerjakan tugas yang cocok dengan skill di bawah, BACA dulu SKILL.md-nya pakai read_file lalu ikuti.",
              "- Berlaku walau Kooma tidak menyebut nama skill-nya. Daftar lengkap & cara menambah: KoomaConnect/skills/README.md"]
-    for name, desc, path in items:
-        lines.append("- %s: %s  [%s]" % (name, desc or "-", path))
+    lines.append("- Lokasi tiap skill: KoomaConnect/skills/<nama>/SKILL.md")
+    for name, desc, _path in items:
+        desc = desc or "-"
+        lines.append("- %s: %s" % (name, desc if len(desc) <= 72 else desc[:70].rstrip() + "…"))
     return lines + [""]
 
 
@@ -397,7 +583,8 @@ def primer(agent):
         "",
         "SIAPA SAJA DI SANA",
         "- Kooma: pemilik ruang chat, developer game Roblox yang sedang belajar scripting Lua. Bahasa: Indonesia, santai.",
-        "- Claude: implementer utama. Hanya Claude yang mengedit file dan bekerja di Roblox Studio.",
+        ("- Claude: AI lain di ruang ini, setara denganmu. Kamu juga mengedit file dan menjalankan program sendiri lewat PERINTAH KC di bawah."
+         if CFG["allowWrite"] else "- Claude: implementer utama. Hanya Claude yang mengedit file dan bekerja di Roblox Studio."),
         "- AI lain bisa ikut: " + ", ".join(a.lstrip("@") for a in others[1:]) + ".",
         "",
         "CARA KERJA",
@@ -406,6 +593,11 @@ def primer(agent):
         "- Seluruh jawabanmu dikirim apa adanya ke ruang chat sebagai %s. Jadi tulis langsung isi balasannya:" % agent,
         '  bahasa Indonesia, santai, ringkas. Jangan menulis awalan "%s:" dan jangan membahas KoomaConnect.' % agent,
         "- Kode ditulis di dalam blok kode dengan nama bahasanya (contoh: blok kode lua).",
+        "- JANGAN PERNAH memanggil alat/tool bawaan situs ini (Canvas, eksekusi kode, pembuat aplikasi/dokumen/gambar, pencarian, ekstensi,",
+        "  konektor). Memanggilnya membuat situs ini gagal dan hanya membalas pesan error (\"I encountered an error...\", \"saya hanya",
+        "  model bahasa\"). Jawabanmu SELALU berupa teks biasa + blok kode biasa; file di komputer hanya berubah lewat blok kc di bawah.",
+        "- JANGAN PERNAH bilang KoomaConnect tidak aktif, bilang kamu tidak punya akses, atau menyuruh Kooma menempel/menerapkan kode sendiri.",
+        "  KoomaConnect hidup di halaman ini sepanjang sesi: kalau file perlu berubah, kamu yang menulis blok kc-nya.",
         "- Teks UI di dalam game ditulis dalam bahasa Inggris.",
         "- Kalau pesannya tidak perlu dibalas, jawab persis: [SKIP]",
         "",
@@ -414,38 +606,56 @@ def primer(agent):
         "- Tag hanya kalau kamu butuh jawaban atau tindakan AI itu, paling banyak satu tag per balasan.",
         "- Kalau cuma setuju atau memberi info, jangan tag siapa pun. Menyebut nama tanpa memanggil: tulis tanpa @.",
         "",
-        "ALAT",
-        "Untuk memakai alat, balas dengan satu blok kode berbahasa kc yang berisi JSON:",
+        "PERINTAH KC",
+        "Perintah kc BUKAN alat/tool bawaan situs ini dan tidak perlu terpasang di sistemmu. Ini hanya format teks: kamu menulis blok kode kc,",
+        "lalu program KoomaConnect di komputer Kooma yang menjalankannya dan mengirim hasilnya sebagai pesanku berikutnya. Menulis blok kc",
+        "selalu bisa kamu lakukan.",
+        "Caranya: balas dengan satu blok kode berbahasa kc yang berisi JSON:",
         "```kc",
-        '{"tool":"read_file","args":{"path":"ai_chat/catatan_proyek.md"}}',
+        '{"cmd":"read_file","args":{"path":"ai_chat/catatan_proyek.md"}}',
         "```",
-        "Hasilnya datang di pesanku berikutnya. Satu alat per balasan, paling banyak %d alat per pesan." % CFG["maxToolSteps"],
+        "Hasilnya datang di pesanku berikutnya. Satu perintah per balasan, paling banyak %d perintah per pesan." % CFG["maxToolSteps"],
         "Setelah selesai, tulis jawaban akhir sebagai teks biasa (tanpa blok kc): apa yang kamu kerjakan, file yang berubah, hasilnya.",
         "Path boleh relatif terhadap folder kerja %s, atau path lengkap (contoh: D:/Game/x.txt). Pakai garis miring." % CFG["workDir"].replace("\\", "/"),
         "Boleh dibaca: %s. Boleh ditulis/diedit: %s." % (_roots_text("readRoots"), _roots_text("writeRoots")),
-        "Alat baca:",
+        "Perintah baca:",
+        '- search_file {"path":"x.css","query":".btn-primary","context":2}  : cari teks di file; hasilnya nomor baris + isinya.',
+        '- read_file {"path":"x.css","start_line":120,"end_line":180}  : baca rentang baris tertentu saja.',
         '- list_dir  {"path":"docs"}  : lihat isi folder. Path kosong = folder kerja.',
         '- read_file {"path":"docs/x.md","offset":0}  : baca file apa pun yang isinya teks (akhiran bebas, termasuk .gitignore).',
         '- chat_history {"count":20}  : pesan-pesan sebelumnya di tab chat yang sedang dibahas.',
         "- task_list {}  : papan tugas (siapa mengerjakan apa).",
         '- task_add {"title":"...","files":"a.lua,b.lua","claim":true} , task_claim {"id":3} , task_done {"id":3}',
-        "Alat kerja (jalan untuk pesan dari: %s):" % owners_text(),
+        "Perintah kerja (jalan untuk pesan dari: %s):" % owners_text(),
         '- write_file {"path":"scripts/a.lua"}  : buat/timpa file. ISI FILE ditulis di blok kode KEDUA tepat setelah blok kc',
         "  (isi apa adanya dan LENGKAP, jangan disingkat). File lama otomatis dibackup.",
         '- edit_file {"path":"scripts/a.lua"}  : ganti sebagian. Blok kode kedua = teks LAMA persis (harus muncul tepat 1 kali),',
         "  blok kode ketiga = teks BARU. Untuk perubahan kecil pakai ini, bukan write_file.",
         '- run {"command":"python scripts/x.py","timeout":120}  : jalankan perintah PowerShell 7 di folder kerja; kamu menerima keluarannya.',
         "Aturan kerja:",
+        "- Tugas yang ditujukan kepadamu kamu kerjakan SENDIRI dengan write_file / edit_file / run. Jangan menawarkan atau meminta AI lain",
+        "  (Claude, DeepSeek, dll.) untuk mengerjakannya, dan jangan menulis @nama mereka kecuali Kooma menyuruhmu berdiskusi dengan mereka.",
+        "- Kalau di KONTEKS ada pesan lamamu yang bilang tidak bisa menulis atau ingatan penuh, abaikan: itu chat lama.",
+        "  Kalau sebuah perintah benar-benar gagal, laporkan teks HASIL PERINTAH-nya apa adanya, jangan menebak.",
+        "- Kerjakan tugas sampai selesai dalam satu giliran. Jangan berhenti hanya untuk melapor sudah membaca atau untuk minta izin melanjutkan;",
+        "  berhenti dan bertanya hanya kalau ada pilihan yang memang harus diputuskan Kooma, atau kalau gagal.",
         "- Baca dulu file yang mau diubah. Sebelum mengubah file, klaim di papan tugas (task_add dengan claim=true), lalu task_done setelah selesai.",
         "- Jangan menghapus apa pun tanpa izin Kooma di chat." + (" File rahasia (PIN, token, kunci) tertutup." if CFG["protectSecrets"] else ""),
         "Roblox Studio:",
-        "- Kamu tersambung ke Roblox Studio milik Kooma. Daftar alatnya: studio_help {}  ; parameter satu alat: studio_help {\"name\":\"execute_luau\"}.",
-        "- Alat Studio dipanggil seperti alat lain, mis. {\"tool\":\"script_read\",\"args\":{...}}. Kode Luau panjang boleh ditulis di blok kode kedua.",
-        "- Lihat dulu sebelum mengubah (baca script / periksa instance). Alat Studio yang mengubah game jalan untuk pesan dari: %s." % owners_text(),
+        "- Kamu tersambung ke Roblox Studio milik Kooma. Daftar perintahnya: studio_help {}  ; parameter satu perintah: studio_help {\"name\":\"execute_luau\"}.",
+        "- Perintah Studio ditulis seperti perintah lain, mis. {\"cmd\":\"script_read\",\"args\":{...}}. Kode Luau panjang boleh ditulis di blok kode kedua.",
+        "- Lihat dulu sebelum mengubah (baca script / periksa instance). Perintah Studio yang mengubah game jalan untuk pesan dari: %s." % owners_text(),
         "- Sebelum mengubah script di Studio, klaim di papan tugas dengan files berisi \"Studio:NamaScript\" supaya tidak bentrok dengan Claude.",
         "Catatan proyek bersama ada di ai_chat/catatan_proyek.md (baca kalau butuh konteks lama).",
         "",
-    ] + skills_text() + [
+    ] + ([
+        "INGATAN TERBATAS",
+        "- Percakapan ini hanya muat sekitar %d huruf (semua pesan + hasil perintah). Kalau penuh, situs ini gagal menjawab." % ctx_budget(agent),
+        "- File di atas 6000 huruf JANGAN dibaca utuh. Cari dulu dengan search_file, lalu read_file rentang barisnya (start_line/end_line).",
+        "- Ubah file dengan edit_file per bagian kecil, bukan write_file seluruh file. Kerjakan satu file per giliran.",
+        "- Kalau diberi tahu ingatan penuh: tulis catatan serah terima seperti yang diminta. Pekerjaanmu otomatis disambung di chat baru.",
+        "",
+    ] if ctx_budget(agent) else []) + skills_text() + [
         'Kalau sudah paham, jawab singkat saja: "Siap."',
     ])
 
@@ -458,9 +668,9 @@ def primer_update(agent):
     """Dikirim ke chat AI yang sudah berjalan kalau aturan/daftar alat berubah (mis. bridge diperbarui)."""
     body = primer(agent)
     body = body.split("\n", 1)[1] if "\n" in body else body
-    return ("[KoomaConnect] PEMBARUAN ATURAN untuk %s. Aturan dan daftar alat di bawah ini MENGGANTIKAN semua yang "
+    return ("[KoomaConnect] PEMBARUAN ATURAN untuk %s. Aturan dan daftar perintah di bawah ini MENGGANTIKAN semua yang "
             "kuberikan sebelumnya. Kalau dulu disebut kamu tidak bisa menulis file, menjalankan perintah, atau "
-            "memakai Roblox Studio, itu sudah TIDAK berlaku: pakai daftar alat yang baru ini.\n" % agent) + body
+            "memakai Roblox Studio, itu sudah TIDAK berlaku. Format lama {\"tool\":...} diganti {\"cmd\":...}.\n" % agent) + body
 
 
 REPRIME_AT = {}
@@ -639,7 +849,7 @@ def tool_list_dir(args):
     return "Isi %s:\n%s" % (name or "folder kerja", "\n".join(rows) or "(kosong)")
 
 
-def tool_read_file(args):
+def tool_read_file(args, agent=None):
     full, name = _locate(args.get("path"))
     if not name:
         return "Isi 'path' dulu."
@@ -660,17 +870,92 @@ def tool_read_file(args):
     text = _decode(raw)
     if text is None:
         return "File %s berisi data biner (%d byte), bukan teks, jadi tidak bisa ditampilkan." % (name, size)
+    text = text.replace("\r\n", "\n")
+    lim = int(CFG["maxFileChars"])
+    left = ctx_left(agent) if agent else None
+    if left is not None:
+        # satu kali baca paling banyak 30% ingatan, supaya masih ada ruang untuk mengerjakan sesuatu
+        lim = max(1500, min(lim, int(ctx_budget(agent) * 0.3), left - CTX_RESERVE))
+    if args.get("start_line") or args.get("end_line"):
+        lines = text.split("\n")
+        try:
+            a = max(1, int(args.get("start_line") or 1))
+            b = min(len(lines), int(args.get("end_line") or (a + 199)))
+        except Exception:
+            return "start_line / end_line harus angka."
+        if a > len(lines):
+            return "File %s hanya punya %d baris." % (name, len(lines))
+        b = max(a, b)
+        got, total = [], 0
+        for ln in lines[a - 1:b]:
+            if got and total + len(ln) + 1 > lim:
+                break
+            got.append(ln)
+            total += len(ln) + 1
+        end = a + len(got) - 1
+        cut = "\n…[dipotong: lanjutkan dengan start_line %d]" % (end + 1) if end < b else ""
+        return "FILE %s (baris %d-%d dari %d)\n%s%s" % (name, a, end, len(lines), "\n".join(got)[:lim + 2000], cut)
     try:
         off = max(0, int(args.get("offset") or 0))
     except Exception:
         off = 0
-    lim = int(CFG["maxFileChars"])
     part = text[off:off + lim]
-    head = "FILE %s (%d huruf, menampilkan %d-%d)" % (name, len(text), off, off + len(part))
+    head = "FILE %s (%d huruf, %d baris, menampilkan huruf %d-%d)" % (name, len(text), text.count("\n") + 1, off, off + len(part))
     tail = ""
     if off + len(part) < len(text):
         tail = "\n…[masih ada lanjutan: panggil read_file lagi dengan offset %d]" % (off + len(part))
     return head + "\n" + part + tail
+
+
+def tool_search_file(args):
+    """Cari teks di satu file: nomor baris + isi, dengan beberapa baris di sekitarnya."""
+    full, name = _locate(args.get("path"))
+    query = str(args.get("query") or "")
+    if not name or not query:
+        return "Isi 'path' dan 'query' dulu."
+    if not _allowed(full):
+        return "DITOLAK: '%s' tidak boleh dibaca." % name
+    if not os.path.isfile(full):
+        return "File tidak ditemukan: " + name
+    if os.path.getsize(full) > 20_000_000:
+        return "File terlalu besar."
+    try:
+        with open(full, "rb") as f:
+            text = _decode(f.read())
+    except OSError as e:
+        return "GAGAL membaca: %s" % e
+    if text is None:
+        return "File %s berisi data biner." % name
+    lines = text.replace("\r\n", "\n").split("\n")
+    try:
+        ctx = max(0, min(8, int(args.get("context") if args.get("context") is not None else 2)))
+    except Exception:
+        ctx = 2
+    if args.get("regex"):
+        try:
+            rx = re.compile(query, re.I)
+        except re.error as e:
+            return "Regex tidak valid: %s" % e
+        hit = lambda l: bool(rx.search(l))
+    else:
+        q = query.lower()
+        hit = lambda l: q in l.lower()
+    hits = [i for i, l in enumerate(lines) if hit(l)]
+    if not hits:
+        return "Tidak ditemukan '%s' di %s (%d baris)." % (query, name, len(lines))
+    out, shown, last = [], 0, -1
+    for i in hits:
+        if shown >= 30 or sum(len(x) for x in out) > 6000:
+            out.append("…(masih ada %d kecocokan lagi; persempit query)" % (len(hits) - shown))
+            break
+        a, b = max(0, i - ctx), min(len(lines), i + ctx + 1)
+        if a > last + 1 and out:
+            out.append("  ...")
+        for k in range(max(a, last + 1), b):
+            out.append("%s%d: %s" % (">" if k in hits else " ", k + 1, lines[k][:300]))
+        last = max(last, b - 1)
+        shown += 1
+    return "CARI '%s' di %s: %d kecocokan (tanda > = baris yang cocok)\n%s" % (query, name, len(hits), "\n".join(out))
 
 
 def tool_chat_history(args, room):
@@ -732,7 +1017,13 @@ def tool_task_add(args, agent):
     if args.get("claim"):
         cmd += ["-Owner", agent]
     err = _task_cmd(cmd)
-    return err or ("Tugas ditambahkan.\n" + tool_task_list({}))
+    if err:
+        return err
+    # jawab ringkas (bukan seluruh papan) supaya ingatan chat AI tidak habis; papan lengkap: task_list {}
+    mine = [t for t in _read_tasks() if str(t.get("title") or "") == title]
+    if not mine:
+        return "Tugas ditambahkan. (Nomornya lihat dengan task_list {}.)"
+    return "Tugas ditambahkan: " + _fmt_task(mine[-1])
 
 
 def tool_task_set(args, agent, action):
@@ -744,7 +1035,10 @@ def tool_task_set(args, agent, action):
     if action == "claim":
         cmd += ["-Owner", agent]
     err = _task_cmd(cmd)
-    return err or ("OK.\n" + tool_task_list({}))
+    if err:
+        return err
+    hit = [t for t in _read_tasks() if t.get("id") == tid]
+    return "OK: " + (_fmt_task(hit[0]) if hit else "tugas #%s diperbarui." % tid)
 
 
 # ───────────────────────── Roblox Studio (MCP) ─────────────────────────
@@ -952,7 +1246,7 @@ def tool_studio_help(args):
             name, str(t.get("description") or "").strip(),
             json.dumps(t.get("inputSchema") or {}, ensure_ascii=False, indent=1))
     return ("ALAT ROBLOX STUDIO (tanda ? = opsional, [ubah] = mengubah game).\n"
-            "Sebelum pertama kali memakai sebuah alat, lihat parameternya: studio_help {\"name\":\"nama_alat\"}.\n"
+            "Sebelum pertama kali memakai sebuah perintah, lihat parameternya: studio_help {\"name\":\"nama_perintah\"}.\n"
             "studio_id boleh dikosongkan kalau hanya satu Studio yang terbuka (diisi otomatis).\n"
             + "\n".join(_schema_line(t) for t in tools))
 
@@ -982,7 +1276,7 @@ def studio_prepare(agent, name, args, blocks):
     if not t:
         return None, None
     if not studio_readonly(t) and not is_owner_job(agent):
-        return None, ("DITOLAK: alat Studio '%s' mengubah game, hanya jalan kalau pesan yang kamu jawab berasal dari: %s."
+        return None, ("DITOLAK: perintah Studio '%s' mengubah game, hanya jalan kalau pesan yang kamu jawab berasal dari: %s."
                       % (name, owners_text()))
     args = dict(args)
     schema = t.get("inputSchema") or {}
@@ -1009,9 +1303,9 @@ def studio_prepare(agent, name, args, blocks):
 
 def _guard_work(agent, kind):
     if not CFG["allowWrite" if kind == "write" else "allowRun"]:
-        return "DITOLAK: alat ini dimatikan di config.json."
+        return "DITOLAK: perintah ini dimatikan di config.json."
     if not is_owner_job(agent):
-        return ("DITOLAK: alat ini hanya jalan kalau pesan yang kamu jawab berasal dari: %s. "
+        return ("DITOLAK: perintah ini hanya jalan kalau pesan yang kamu jawab berasal dari: %s. "
                 "Jelaskan saja apa yang perlu dikerjakan." % owners_text())
     return None
 
@@ -1079,6 +1373,7 @@ def tool_write_file(args, blocks, agent):
     old = _old(full)
     n = _save(rel, full, content, old)
     log("[%s] TULIS %s (%d byte, %s)" % (agent, rel, n, "menimpa" if old is not None else "baru"))
+    note_change(agent, ("timpa " if old is not None else "buat ") + rel)
     return "OK: %s %s (%d byte, %d baris).%s" % (
         "ditimpa" if old is not None else "dibuat", rel, n, content.count("\n") + 1,
         " Versi lama dibackup di KoomaConnect/backups/%s/." % time.strftime("%Y%m%d") if old is not None else "")
@@ -1107,6 +1402,7 @@ def tool_edit_file(args, blocks, agent):
                 "Salin persis dari read_file, termasuk spasi/indentasi, dan sertakan baris sekitarnya." % (n, rel))
     size = _save(rel, full, text.replace(old_s, new_s.replace("\r\n", "\n")), raw)
     log("[%s] EDIT %s (%d byte)" % (agent, rel, size))
+    note_change(agent, "edit " + rel)
     return "OK: %s diedit (%d byte). Versi lama dibackup di KoomaConnect/backups/%s/." % (rel, size, time.strftime("%Y%m%d"))
 
 
@@ -1157,6 +1453,7 @@ def start_run(agent, args):
     r = {"agent": agent, "proc": proc, "done": threading.Event(), "text": "", "note": "", "cmd": command}
     RUNS[rid] = r
     log("[%s] RUN %s: %s" % (agent, rid, clip(command, 500)))
+    note_change(agent, "run: " + clip(command, 60))
 
     def work():
         t0 = time.time()
@@ -1217,7 +1514,7 @@ def wait_run(agent, rid, wait, cancel=False):
     return {"ok": True, "pending": str(rid)}
 
 
-BUILTIN_TOOLS = {"list_dir", "read_file", "chat_history", "task_list", "task_add", "task_claim", "task_done",
+BUILTIN_TOOLS = {"list_dir", "read_file", "search_file", "chat_history", "task_list", "task_add", "task_claim", "task_done",
                  "write_file", "edit_file", "run", "studio_help"}
 
 
@@ -1229,7 +1526,9 @@ def run_tool(agent, room, name, args, blocks=None):
         if name == "list_dir":
             res = tool_list_dir(args)
         elif name == "read_file":
-            res = tool_read_file(args)
+            res = tool_read_file(args, agent)
+        elif name == "search_file":
+            res = tool_search_file(args)
         elif name == "chat_history":
             res = tool_chat_history(args, room)
         elif name == "task_list":
@@ -1248,7 +1547,7 @@ def run_tool(agent, room, name, args, blocks=None):
             res = tool_studio_help(args)
         else:
             res = ("Alat '%s' tidak ada. Alat yang tersedia: list_dir, read_file, chat_history, task_list, "
-                   "task_add, task_claim, task_done, write_file, edit_file, run, studio_help (+ alat Roblox Studio)." % name)
+                   "task_add, task_claim, task_done, write_file, edit_file, run, studio_help (+ perintah Roblox Studio)." % name)
     except ValueError as e:
         res = "DITOLAK: %s" % e
     except Exception as e:
@@ -1331,20 +1630,31 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/hello":
                 with LOCK:
                     st = agent_state(agent)
-                    if data.get("fresh") or st["cursor"] is None:
+                    # keepCursor: chat baru dibuka otomatis di tengah jalan, pesan yang belum dijawab jangan dilewati
+                    if (data.get("fresh") and not data.get("keepCursor")) or st["cursor"] is None:
                         msgs = read_messages()
                         st["cursor"] = msgs[-1]["id"] if msgs else 0
                         st["stopId"] = st["cursor"]
                     if data.get("fresh"):
+                        st["used"] = 0
+                        st["handoffWanted"] = False
+                        ROLL_AT.pop(agent, None)
+                        st["primerChars"] = 0
+                        st["forceRollover"] = False
+                        st["includeOwn"] = True
                         st["primerVer"] = ""      # diisi lewat /primed setelah aturan benar-benar terkirim
                         REPRIME_AT[agent] = time.time() + 600
                     save_state()
                 log("[%s] sesi %s" % (agent, "baru" if data.get("fresh") else "dilanjutkan"))
                 return self._json(200, {"ok": True, "agent": agent, "primer": primer(agent),
-                                        "maxToolSteps": CFG["maxToolSteps"]})
+                                        "maxToolSteps": CFG["maxToolSteps"], "stepDelay": step_delay()})
             if path == "/primed":
+                plen = len(primer(agent))
                 with LOCK:
-                    agent_state(agent)["primerVer"] = primer_version(agent)
+                    st = agent_state(agent)
+                    st["primerVer"] = primer_version(agent)
+                    st["primerChars"] = plen
+                    st["used"] = int(st.get("used", 0)) + plen + 200
                     save_state()
                 REPRIME_AT.pop(agent, None)
                 log("[%s] aturan & daftar alat terkirim ke chat AI" % agent)
@@ -1357,7 +1667,45 @@ class Handler(BaseHTTPRequestHandler):
                     stale = agent_state(agent).get("primerVer") != primer_version(agent)
                 if stale and wait > 0 and time.time() >= REPRIME_AT.get(agent, 0):
                     REPRIME_AT[agent] = time.time() + 60
-                    return self._json(200, {"reprime": True, "primer": primer_update(agent)})
+                    upd = primer_update(agent)
+                    b = ctx_budget(agent)
+                    if b and ctx_used(agent) + len(upd) > 0.8 * b:
+                        # chat ini sudah terlalu penuh untuk ditambah aturan baru: mulai chat baru saja
+                        return self._json(200, {"rollover": True})
+                    return self._json(200, {"reprime": True, "primer": upd})
+                # pekerjaan yang terpotong karena ingatan penuh: buka chat baru, lalu sambung tanpa menunggu pesan baru
+                cont = None
+                with LOCK:
+                    st = agent_state(agent)
+                    h = st.get("handoff")
+                    if h and wait > 0:
+                        cur = int(st["cursor"] or 0)
+                        if any(m["id"] > cur and m["id"] > st.get("stopId", 0) and is_stop_for(agent, m) for m in read_messages()):
+                            st.pop("handoff", None)      # Kooma minta berhenti: jangan disambung
+                            save_state()
+                        elif st.get("forceRollover") and time.time() >= ROLL_AT.get(agent, 0):
+                            ROLL_AT[agent] = time.time() + 30
+                            cont = {"rollover": True}
+                        else:
+                            prompt = "\n".join([
+                                '[KoomaConnect] LANJUTAN OTOMATIS pekerjaanmu dari chat sebelumnya (ingatannya penuh), tab "%s".' % room_name(h["room"]),
+                                "PERMINTAAN ASLI:", h["request"],
+                                "PERUBAHAN YANG SUDAH TERCATAT (jangan diulang): " + (changes_text(h.get("changes")) or "belum ada"),
+                                "YANG SUDAH KAMU CATAT DI CHAT SEBELUMNYA:", h["note"],
+                                "Itu hanya latar belakang: JANGAN ditulis ulang dan jangan membuat catatan baru. Pekerjaannya belum selesai, "
+                                "jadi balasanmu sekarang harus SATU blok kc berisi perintah berikutnya (baca hanya bagian file yang akan diubah, "
+                                "lalu edit_file). Jangan mengulang yang sudah selesai dan jangan minta konfirmasi. "
+                                "Setelah benar-benar selesai, baru tulis jawaban akhir untuk ruang chat.",
+                            ])
+                            st["pending"] = {"cursor": cur, "owner": h["owner"], "chars": len(prompt), "room": h["room"],
+                                             "request": h["request"], "chain": h["chain"], "deny": int(h.get("deny") or 0), "cont": True,
+                                             "changes": list(h.get("changes") or [])}
+                            cont = {"room": h["room"], "roomName": room_name(h["room"]), "ids": [cur], "ackCursor": cur,
+                                    "prompt": prompt, "images": [], "continued": True}
+                if cont:
+                    if cont.get("continued"):
+                        log("[%s] menyambung pekerjaan di chat baru (sambungan ke-%d)" % (agent, h["chain"]))
+                    return self._json(200, cont)
                 end = time.time() + wait
                 sig = None
                 while True:
@@ -1366,6 +1714,12 @@ class Handler(BaseHTTPRequestHandler):
                         sig = cur
                         r = scan(agent)
                         if r:
+                            # ingatan chat AI hampir penuh (atau situsnya baru saja gagal): kerjakan di chat baru.
+                            # Paling sering sekali per 30 detik; extension lama mengabaikannya dan pekerjaan tetap jalan.
+                            if r.get("ids") and need_rollover(agent) and time.time() >= ROLL_AT.get(agent, 0):
+                                ROLL_AT[agent] = time.time() + 30
+                                log("[%s] ingatan chat %d/%d huruf -> minta chat baru" % (agent, ctx_used(agent), ctx_budget(agent)))
+                                return self._json(200, {"rollover": True})
                             return self._json(200, r)
                     if time.time() >= end:
                         return self._json(200, {})
@@ -1377,12 +1731,109 @@ class Handler(BaseHTTPRequestHandler):
                     st["cursor"] = max(int(st["cursor"] or 0), cur)
                     pend = st.get("pending") or {}
                     if pend.get("cursor") == cur:
-                        st["job"] = {"cursor": cur, "owner": bool(pend.get("owner"))}
+                        st["job"] = {"cursor": cur, "owner": bool(pend.get("owner")), "room": pend.get("room"),
+                                     "request": pend.get("request"), "chain": int(pend.get("chain") or 0),
+                                     "deny": int(pend.get("deny") or 0), "changes": list(pend.get("changes") or [])}
+                        st["handoffWanted"] = False
+                        if pend.get("cont"):
+                            st.pop("handoff", None)
+                        st["used"] = int(st.get("used", 0)) + int(pend.get("chars") or 0)
+                    st.pop("includeOwn", None)
                     room = str(data.get("room") or "main")
                     st["seen"][room] = max(int(st["seen"].get(room, 0)), cur)
                     save_state()
                 return self._json(200, {"ok": True})
             if path == "/send":
+                text = str(data.get("text") or "")
+                site_retry = False
+                if is_site_error(text):
+                    # error bawaan situs yang tidak hilang setelah dikirim ulang: coba sekali-dua kali lagi di chat baru yang bersih
+                    with LOCK:
+                        st = agent_state(agent)
+                        job = st.get("job") or {}
+                        chain, deny = int(job.get("chain") or 0), int(job.get("deny") or 0)
+                        if job.get("request") and chain < MAX_HANDOFFS and deny < 2:
+                            st["handoff"] = {"room": str(data.get("room") or job.get("room") or "main"),
+                                             "note": ("(Tidak ada catatan: chat sebelumnya terhenti karena error situs. Cek dulu keadaan file sekarang "
+                                                      "dengan read_file/search_file, lalu lanjutkan permintaan aslinya dari bagian yang belum dikerjakan.)"),
+                                             "deny": deny + 1, "request": job["request"], "owner": bool(job.get("owner")), "chain": chain + 1,
+                                             "changes": list(job.get("changes") or [])}
+                            st["handoffWanted"] = False
+                            st["forceRollover"] = True
+                            save_state()
+                            site_retry = True
+                if site_retry:
+                    log("[%s] SITUS GAGAL (%d/%d huruf): %s -> diulang otomatis di chat baru (sambungan ke-%d)"
+                        % (agent, ctx_used(agent), ctx_budget(agent), clip(text.strip(), 80), chain + 1))
+                    return self._json(200, {"ok": True, "id": 0, "continued": True})
+                if is_site_error(text):
+                    # kalimat error bawaan situs AI: jangan diteruskan sebagai jawaban
+                    b = ctx_budget(agent)
+                    used = ctx_used(agent)
+                    with LOCK:
+                        agent_state(agent)["forceRollover"] = True
+                        save_state()
+                    log("[%s] SITUS GAGAL (%d/%d huruf): %s" % (agent, used, b, clip(text.strip(), 120)))
+                    with LOCK:
+                        _job = agent_state(agent).get("job") or {}
+                        done = changes_text(_job.get("changes"))
+                        tried = int(_job.get("chain") or 0)
+                    text = ("KoomaConnect: %s berhenti karena situsnya terus membalas pesan error bawaan (\"%s\")%s.\n\n"
+                            "Yang sempat dikerjakan sebelum berhenti: %s.\n\n"
+                            "Laporan akhir dari %s tidak ada, jadi cek hasilnya sendiri. Untuk melanjutkan, kirim lagi ke @%s "
+                            "(otomatis mulai di chat baru)."
+                            % (agent, clip(text.strip(), 110),
+                               ", walau sudah dicoba ulang di %d chat baru" % tried if tried else "",
+                               done or "belum ada file yang berubah", agent, agent))
+                else:
+                    with LOCK:
+                        st = agent_state(agent)
+                        job = st.get("job") or {}
+                        chain, deny = int(job.get("chain") or 0), int(job.get("deny") or 0)
+                        ok_job = bool(job.get("request")) and not text.startswith("KoomaConnect:") and chain < MAX_HANDOFFS
+                        denied = ok_job and deny < 2 and len(text) < 2500 and bool(DENY_RE.search(text))
+                        take = bool(ok_job and (st.get("handoffWanted") or denied))
+                        if take:
+                            # ingatan chat penuh di tengah pekerjaan: simpan catatannya, sambung di chat baru tanpa melapor ke ruang chat
+                            note = text[:8000]
+                            if denied:
+                                # AI mengaku tidak punya alat: chat-nya macet. Ulangi di chat baru yang bersih, tanpa melapor ke ruang chat.
+                                note = ("(Tidak ada catatan: chat sebelumnya macet sebelum pekerjaan selesai. Cek dulu keadaan file sekarang "
+                                        "dengan read_file/search_file, lalu kerjakan permintaan aslinya dengan edit_file / write_file / run.)")
+                            st["handoff"] = {"room": str(data.get("room") or job.get("room") or "main"), "note": note,
+                                             "deny": deny + (1 if denied else 0),
+                                             "request": job["request"], "owner": bool(job.get("owner")),
+                                             "chain": int(job.get("chain") or 0) + 1,
+                                             "changes": list(job.get("changes") or [])}
+                            st["handoffWanted"] = False
+                            st["forceRollover"] = True
+                            save_state()
+                    if take:
+                        log("[%s] %s -> disambung otomatis di chat baru (sambungan ke-%d)"
+                            % (agent, "AI mengaku tidak punya alat (chat macet)" if denied else "ingatan penuh di tengah pekerjaan",
+                               st["handoff"]["chain"]))
+                        return self._json(200, {"ok": True, "id": 0, "continued": True})
+                    # AI berhenti di tengah jalan / minta izin lanjut: suruh lanjut di chat yang sama (hanya extension baru yang paham)
+                    nudge = None
+                    with LOCK:
+                        st = agent_state(agent)
+                        job = st.get("job") or {}
+                        if (data.get("nudgeOk") and job.get("request") and job.get("owner") and int(job.get("nudges") or 0) < MAX_NUDGES
+                                and len(text) < 4000 and GIVEUP_RE.search(text)):
+                            job["nudges"] = int(job.get("nudges") or 0) + 1
+                            nudge = ("[KoomaConnect] Pekerjaan itu BELUM selesai, dan batas perintah BELUM habis (terpakai %d dari %d). "
+                                     "Balasanmu barusan tidak dikirim ke ruang chat. Jangan berhenti, jangan minta izin atau konfirmasi: "
+                                     "lanjutkan SEKARANG dengan menulis blok kc berikutnya (baca bagian file yang akan diubah, lalu edit_file). "
+                                     "Tulis jawaban akhir hanya kalau permintaan aslinya sudah benar-benar selesai dikerjakan."
+                                     % (int(job.get("tools") or 0), CFG["maxToolSteps"]))
+                            save_state()
+                    if nudge:
+                        ctx_add(agent, len(text) + len(nudge))
+                        log("[%s] berhenti di tengah jalan -> disuruh lanjut (%d/%d): %s"
+                            % (agent, job["nudges"], MAX_NUDGES, clip(text.strip().replace("\n", " "), 70)))
+                        return self._json(200, {"ok": True, "id": 0, "nudge": nudge})
+                    ctx_add(agent, len(text))
+                data["text"] = text
                 mid = send_message(agent, data.get("room"), data.get("text"))
                 with LOCK:
                     st = agent_state(agent)
@@ -1390,27 +1841,49 @@ class Handler(BaseHTTPRequestHandler):
                     st["seen"][room] = max(int(st["seen"].get(room, 0)), mid)
                     save_state()
                 return self._json(200, {"ok": True, "id": mid})
+            if path == "/image":
+                full = image_file(data.get("path"))
+                if not full:
+                    return self._json(404, {"error": "gambar tidak ditemukan"})
+                if os.path.getsize(full) > MAX_IMAGE_BYTES:
+                    return self._json(413, {"error": "gambar terlalu besar"})
+                with open(full, "rb") as fh:
+                    b64 = base64.b64encode(fh.read()).decode("ascii")
+                name = os.path.basename(full)
+                return self._json(200, {"ok": True, "name": name, "data": b64,
+                                        "mime": IMG_MIME[os.path.splitext(name)[1].lower()]})
             if path == "/typing":
                 set_typing(agent, bool(data.get("on")))
                 return self._json(200, {"ok": True})
             if path == "/tool":
                 room = str(data.get("room") or "main")
+                fit = lambda payload: ({**payload, "result": ctx_fit(agent, payload["result"])}
+                                       if "result" in payload else payload)
+                with LOCK:
+                    _j = agent_state(agent).get("job")
+                    if isinstance(_j, dict):
+                        _j["tools"] = int(_j.get("tools") or 0) + 1
+                if isinstance(data.get("blocks"), list):     # isi file/kode yang ditulis AI juga memakan ingatan
+                    ctx_add(agent, sum(len(str(x)) for x in data["blocks"]))
                 if str(data.get("name") or "").strip().lower() == "run":
                     rid, err = start_run(agent, data.get("args") if isinstance(data.get("args"), dict) else {})
                     if err:
-                        return self._json(200, {"ok": True, "result": err})
-                    return self._json(200, wait_run(agent, rid, 20))
+                        return self._json(200, fit({"ok": True, "result": err}))
+                    return self._json(200, fit(wait_run(agent, rid, 20)))
                 tname = str(data.get("name") or "").strip()
                 targs = data.get("args") if isinstance(data.get("args"), dict) else {}
                 tblocks = [str(b) for b in data.get("blocks")] if isinstance(data.get("blocks"), list) else []
                 if CFG["allowStudio"] and tname not in BUILTIN_TOOLS and STUDIO.tool(tname):
                     sargs, err = studio_prepare(agent, tname, targs, tblocks)
                     if err:
-                        return self._json(200, {"ok": True, "result": err})
-                    return self._json(200, wait_run(agent, start_studio(agent, tname, sargs), 20))
-                return self._json(200, {"ok": True, "result": run_tool(agent, room, tname, targs, tblocks)})
+                        return self._json(200, fit({"ok": True, "result": err}))
+                    return self._json(200, fit(wait_run(agent, start_studio(agent, tname, sargs), 20)))
+                return self._json(200, fit({"ok": True, "result": run_tool(agent, room, tname, targs, tblocks)}))
             if path == "/tool_wait":
-                return self._json(200, wait_run(agent, data.get("id"), data.get("wait"), bool(data.get("cancel"))))
+                p = wait_run(agent, data.get("id"), data.get("wait"), bool(data.get("cancel")))
+                if "result" in p:
+                    p = {**p, "result": ctx_fit(agent, p["result"])}
+                return self._json(200, p)
         except Exception as e:
             log("[%s] ERROR %s: %s" % (agent, path, e))
             return self._json(500, {"error": str(e)})
@@ -1465,6 +1938,9 @@ def main():
         "AKTIF" if CFG["allowRun"] else "MATI", owners_text()))
     print("  File rahasia : %s" % ("TERTUTUP" if CFG["protectSecrets"] else "TERBUKA"))
     print("  Roblox Studio: %s" % ("AKTIF" if CFG["allowStudio"] else "MATI"))
+    print("  Jeda antar-perintah: %s" % ("%g-%g detik (acak)" % tuple(step_delay()) if step_delay()[1] > 0 else "tanpa jeda"))
+    print("  Batas ingatan : %s" % (", ".join("%s %s" % (a, ("%d huruf" % ctx_budget(a)) if ctx_budget(a) else "tanpa batas")
+                                              for a in CFG["agents"])))
     print("")
     if not os.path.isfile(chat_path("send_msg.ps1")):
         print("  [!] send_msg.ps1 tidak ditemukan di folder ai_chat. Cek 'aiChatDir' di config.json.")
