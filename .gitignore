@@ -1,0 +1,9 @@
+config.json
+state.json
+bridge.log
+*.log
+.tmp/
+backups/
+backup_*/
+__pycache__/
+*.pyc

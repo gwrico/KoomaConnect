@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<title>KoomaConnect</title>
+<style>
+  :root { color-scheme: light dark; --bg: #ffffff; --text: #1f2328; --soft: #57606a; --raise: #eef2f7; --line: #d8dee6; --ok: #1a7f4e; --err: #c93a32; --link: #0b57d0; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #1f2023; --text: #f2f2f3; --soft: #b4b8bf; --raise: rgba(255, 255, 255, 0.07); --line: rgba(255, 255, 255, 0.14); --ok: #3fb97c; --err: #ef6b62; --link: #8ab4f8; }
+  }
+  body { margin: 0; width: 290px; padding: 14px; background: var(--bg); color: var(--text);
+         font: 13px/1.45 system-ui, "Segoe UI", Roboto, sans-serif; }
+  h1 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 8px 0; }
+  .dot { width: 6px; height: 6px; border-radius: 999px; background: var(--soft); flex: 0 0 6px; }
+  .dot.ok { background: var(--ok); } .dot.bad { background: var(--err); }
+  label { color: var(--soft); }
+  input { width: 80px; height: 26px; padding: 0 6px; border-radius: 6px; border: 1px solid var(--line); background: transparent; color: var(--text); font: inherit; }
+  button { height: 26px; padding: 0 10px; border: 0; border-radius: 9px; background: var(--raise); color: var(--text); font: inherit; font-weight: 600; cursor: pointer; }
+  ol { margin: 8px 0 0; padding-left: 18px; color: var(--soft); }
+  ol b { color: var(--text); font-weight: 600; }
+  a { color: var(--link); }
+</style>
+</head>
+<body>
+  <h1>KoomaConnect</h1>
+  <div class="row"><span class="dot" id="dot"></span><span id="state">Memeriksa bridge…</span></div>
+  <div class="row"><label for="port">Port bridge</label><input id="port" type="number" min="1024" max="65535"><button id="save" type="button">Simpan</button></div>
+  <ol>
+    <li>Jalankan <b>Jalankan_KoomaConnect.bat</b>.</li>
+    <li>Buka chat baru di <a href="https://chat.deepseek.com" target="_blank" rel="noopener">DeepSeek</a> atau <a href="https://gemini.google.com/app" target="_blank" rel="noopener">Gemini</a>.</li>
+    <li>Klik <b>Mulai</b> di panel pojok kanan bawah.</li>
+    <li>Di Kooma AI Chat, panggil dengan <b>@DeepSeek</b> atau <b>@Gemini</b>.</li>
+  </ol>
+  <script src="popup.js"></script>
+</body>
+</html>

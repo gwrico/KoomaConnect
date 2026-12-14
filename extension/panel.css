@@ -1,0 +1,74 @@
+/* KoomaConnect - bar status di atas kotak ketik situs AI.
+   Mengikuti standar ui-anti-slop: permukaan netral 1 tingkat, tanpa border, tanpa bayangan/glow,
+   tanpa emoji, identitas warna hanya lewat titik 6px, tombol sekunder berwarna kalem.
+   Warna latar & teks disalin dari kotak ketik situs (lihat applyTheme di core/agent.js),
+   jadi bar ikut tema gelap/terang situs. Nilai di bawah ini hanya cadangan. */
+#kc-panel {
+  --kc-bg: #2c2c2e;
+  --kc-text: #f2f2f3;
+  --kc-raise: rgba(255, 255, 255, 0.07);
+  --kc-raise-hover: rgba(255, 255, 255, 0.12);
+  --kc-ok: #3fb97c;
+  --kc-work: #f6cf78;
+  --kc-err: #ef6b62;
+  --kc-soft: color-mix(in srgb, var(--kc-text) 68%, transparent);
+  --kc-idle: color-mix(in srgb, var(--kc-text) 38%, transparent);
+  position: fixed;
+  z-index: 2147483000;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 4px 0 12px;
+  border-radius: 12px;
+  background: var(--kc-bg);
+  color: var(--kc-text);
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1;
+  letter-spacing: 0;
+}
+#kc-panel[data-theme="light"] {
+  --kc-bg: #f1f3f6;
+  --kc-text: #1f2328;
+  --kc-raise: rgba(15, 23, 42, 0.07);
+  --kc-raise-hover: rgba(15, 23, 42, 0.12);
+  --kc-ok: #1a7f4e;
+  --kc-work: #b45309;
+  --kc-err: #c93a32;
+}
+#kc-panel * { box-sizing: border-box; font: inherit; }
+#kc-panel .kc-dot {
+  flex: 0 0 6px; width: 6px; height: 6px; border-radius: 999px;
+  background: var(--kc-idle);
+}
+#kc-panel .kc-title { flex: 0 0 auto; font-weight: 600; white-space: nowrap; }
+#kc-panel .kc-status {
+  flex: 1 1 auto; min-width: 0;
+  color: var(--kc-soft);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+#kc-panel .kc-btn {
+  flex: 0 0 auto;
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 24px; padding: 0 10px 0 8px;
+  border: 0; border-radius: 9px;
+  background: var(--kc-raise); color: var(--kc-text);
+  font-weight: 600; cursor: pointer;
+}
+#kc-panel .kc-btn:hover { background: var(--kc-raise-hover); }
+#kc-panel .kc-btn:focus-visible { outline: 2px solid var(--kc-soft); outline-offset: 1px; }
+#kc-panel .kc-ic {
+  width: 14px; height: 14px; flex: 0 0 14px;
+  fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round;
+}
+#kc-panel[data-state="ok"] .kc-dot { background: var(--kc-ok); }
+#kc-panel[data-state="work"] .kc-dot { background: var(--kc-work); }
+#kc-panel[data-state="off"] .kc-dot,
+#kc-panel[data-state="err"] .kc-dot { background: var(--kc-err); }
+#kc-panel[data-state="off"] .kc-status,
+#kc-panel[data-state="err"] .kc-status { color: var(--kc-text); }
+/* cadangan kalau kotak ketik tidak ditemukan: pojok kanan bawah */
+#kc-panel.kc-float { right: 12px; bottom: 12px; width: 340px; max-width: calc(100vw - 24px); }

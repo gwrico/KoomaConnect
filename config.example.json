@@ -1,0 +1,36 @@
+{
+  "port": 8877,
+  "agents": [
+    "DeepSeek",
+    "Gemini"
+  ],
+  "owners": [
+    "Kooma"
+  ],
+  "readRoots": [
+    ""
+  ],
+  "writeRoots": [
+    ""
+  ],
+  "allowWrite": true,
+  "allowRun": true,
+  "runTimeout": 120,
+  "allowStudio": true,
+  "studioTimeout": 180,
+  "studioBlocked": [
+    "open_cloud_invoke",
+    "subagent",
+    "submit_feedback",
+    "create_skill",
+    "edit_skill",
+    "upload_image",
+    "open_place",
+    "close_place"
+  ],
+  "maxFileChars": 24000,
+  "contextMessages": 12,
+  "maxBotTurns": 3,
+  "maxToolSteps": 12,
+  "allowedExtensionIds": []
+}
